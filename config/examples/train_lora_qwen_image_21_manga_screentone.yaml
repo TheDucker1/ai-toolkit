@@ -8,10 +8,10 @@ config:
       device: cuda:0
       network:
         type: "lora"
-        linear: 16
-        linear_alpha: 16
+        linear: 64
+        linear_alpha: 64
       save:
-        dtype: float16
+        dtype: bf16
         save_every: 250
         max_step_saves_to_keep: 4
         push_to_hub: false
@@ -61,22 +61,27 @@ config:
             #   - "Complete the screentone"
             seed: 42
       train:
-        batch_size: 2
-        steps: 2000
-        gradient_accumulation_steps: 1
+        batch_size: 1
+        steps: 3000
+        gradient_accumulation_steps: 2
         train_unet: true
         train_text_encoder: false
         gradient_checkpointing: true
         noise_scheduler: "flowmatch"
-        optimizer: "adamw8bit"
-        lr: 1e-4
+        optimizer: "automagic5"
+        lr: 1e-6
         dtype: bf16
+        unload_text_encoder: false
+        cache_text_embeddings: false
       model:
-        name_or_path: "Qwen/Qwen-Image-2.1"
-        arch: "qwen_image_21"
+        name_or_path: "Comfy-Org/Qwen-Image-2.1"
+        arch: "qwen_image_2"
         quantize: true
+        qtype: "convrot8"
         quantize_te: true
+        qtype_te: "convrot8"
         low_vram: true
+        layer_offloading: false
       sample:
         sampler: "flowmatch"
         sample_every: 250
