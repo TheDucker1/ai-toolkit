@@ -1112,6 +1112,18 @@ class DatasetConfig:
         self.audio_preserve_pitch: bool = kwargs.get('audio_preserve_pitch', False) # preserve pitch when stretching audio to fit num_frames
         self.audio_normalize: bool = kwargs.get('audio_normalize', False) # normalize audio volume levels when loading
 
+        # Custom on-the-fly manga screentone dataloader options (used when type == 'manga_screentone')
+        self.manga_loader: Optional[dict] = kwargs.get('manga_loader', None)
+        if self.type == 'manga_screentone':
+            if self.cache_latents or self.cache_latents_to_disk or self.cache_text_embeddings:
+                print(
+                    "WARNING: cache_latents / cache_text_embeddings are not supported with "
+                    "on-the-fly manga_screentone dataloader. Disabling caching for this dataset."
+                )
+                self.cache_latents = False
+                self.cache_latents_to_disk = False
+                self.cache_text_embeddings = False
+
 
 def preprocess_dataset_raw_config(raw_config: List[dict]) -> List[dict]:
     """

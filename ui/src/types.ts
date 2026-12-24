@@ -107,7 +107,40 @@ export interface SaveConfig {
   push_to_hub: boolean;
 }
 
+export interface MangaLoaderConfig {
+  pre_filter?: 'vit_small_plus' | 'histogram' | 'none';
+  draft_filter_mode?: 'dense' | 'head';
+  draft_min_mean_change?: number;
+  draft_accept_thresh?: number;
+  enable_post_filter?: boolean;
+  pair_mode?: 'inpaint' | 'full_lineart';
+  full_lineart_prob?: number;
+  mask_mode?: 'mixed' | 'brush' | 'deformed_patch' | 'patch';
+  mask_patch_size?: number;
+  mask_ratio_range?: [number, number];
+  min_masked_change?: number;
+  max_mask_retries?: number;
+  use_mask_as_loss_mask?: boolean;
+  force_grayscale?: boolean;
+  preserve_grayscale_target?: boolean;
+  out_channels?: 1 | 3;
+  bucket_step?: number;
+  max_aspect_ratio?: number;
+  bucket_mode?: 'random_fitting' | 'closest_aspect';
+  crops_per_page?: number;
+  max_crop_retries?: number;
+  denoiser_strength?: number;
+  denoiser_tile_size?: number;
+  line_patch_size?: number;
+  line_stride?: number;
+  auto_levels?: boolean;
+  use_amp?: boolean;
+  prompts?: string[] | string;
+  seed?: number;
+}
+
 export interface DatasetConfig {
+  type?: 'image' | 'manga_screentone';
   batch_size?: number;
   folder_path: string;
   mask_path: string | null;
@@ -136,6 +169,7 @@ export interface DatasetConfig {
   control_path_2?: string | null;
   control_path_3?: string | null;
   auto_frame_count?: boolean;
+  manga_loader?: MangaLoaderConfig;
 }
 
 export interface EMAConfig {

@@ -1254,7 +1254,45 @@ export default function SimpleJob({
                   <div className={datasetStyleClass}>
                     <div>
                       <SelectInput
+                        label="Dataset Loader"
+                        value={dataset.type || 'image'}
+                        onChange={value => {
+                          if (value === 'manga_screentone') {
+                            setJobConfig('manga_screentone', `config.process[0].datasets[${i}].type`);
+                            setJobConfig(false, `config.process[0].datasets[${i}].cache_latents_to_disk`);
+                            if (!dataset.manga_loader) {
+                              setJobConfig(
+                                {
+                                  pre_filter: 'vit_small_plus',
+                                  draft_filter_mode: 'dense',
+                                  draft_min_mean_change: 0.1,
+                                  pair_mode: 'inpaint',
+                                  full_lineart_prob: 0.0,
+                                  mask_mode: 'mixed',
+                                  mask_ratio_range: [0.15, 0.5],
+                                  force_grayscale: true,
+                                  out_channels: 3,
+                                  crops_per_page: 2,
+                                  denoiser_strength: 1.0,
+                                  auto_levels: true,
+                                  use_mask_as_loss_mask: false,
+                                },
+                                `config.process[0].datasets[${i}].manga_loader`,
+                              );
+                            }
+                          } else {
+                            setJobConfig(undefined, `config.process[0].datasets[${i}].type`);
+                            setJobConfig(undefined, `config.process[0].datasets[${i}].manga_loader`);
+                          }
+                        }}
+                        options={[
+                          { value: 'image', label: 'Standard (Image / Video)' },
+                          { value: 'manga_screentone', label: 'Manga Screentone (On-the-Fly)' },
+                        ]}
+                      />
+                      <SelectInput
                         label="Target Dataset"
+                        className="pt-2"
                         value={dataset.folder_path}
                         onChange={value => setJobConfig(value, `config.process[0].datasets[${i}].folder_path`)}
                         options={datasetOptions}
@@ -1508,6 +1546,188 @@ export default function SimpleJob({
                       </div>
                     )}
                   </div>
+                  {dataset.type === 'manga_screentone' && (
+                    <div className="mt-4 pt-4 border-t border-gray-700">
+                      <h3 className="text-sm font-semibold text-gray-300 mb-3">
+                        Manga Screentone Loader Settings (Draft Filter, Processing &amp; Pair)
+                      </h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <div>
+                          <SelectInput
+                            label="Draft Pre-Filter"
+                            value={dataset.manga_loader?.pre_filter || 'vit_small_plus'}
+                            onChange={value =>
+                              setJobConfig(value, `config.process[0].datasets[${i}].manga_loader.pre_filter`)
+                            }
+                            options={[
+                              { value: 'vit_small_plus', label: 'DINOv3 ViT-S+/16 Draft Filter' },
+                              { value: 'histogram', label: 'Multi-Patch Histogram' },
+                              { value: 'none', label: 'None' },
+                            ]}
+                          />
+                          {(dataset.manga_loader?.pre_filter || 'vit_small_plus') === 'vit_small_plus' && (
+                            <>
+                              <SelectInput
+                                label="Draft Filter Mode"
+                                className="pt-2"
+                                value={dataset.manga_loader?.draft_filter_mode || 'dense'}
+                                onChange={value =>
+                                  setJobConfig(
+                                    value,
+                                    `config.process[0].datasets[${i}].manga_loader.draft_filter_mode`,
+                                  )
+                                }
+                                options={[
+                                  { value: 'dense', label: 'Dense (min mean change)' },
+                                  { value: 'head', label: 'Head (accept prob)' },
+                                ]}
+                              />
+                              <NumberInput
+                                label="Min Mean Change"
+                                className="pt-2"
+                                value={dataset.manga_loader?.draft_min_mean_change ?? 0.1}
+                                onChange={value =>
+                                  setJobConfig(
+                                    value,
+                                    `config.process[0].datasets[${i}].manga_loader.draft_min_mean_change`,
+                                  )
+                                }
+                                placeholder="0.10"
+                                min={0}
+                                max={1}
+                              />
+                            </>
+                          )}
+                        </div>
+                        <div>
+                          <SelectInput
+                            label="Pair Mode"
+                            value={dataset.manga_loader?.pair_mode || 'inpaint'}
+                            onChange={value =>
+                              setJobConfig(value, `config.process[0].datasets[${i}].manga_loader.pair_mode`)
+                            }
+                            options={[
+                              { value: 'inpaint', label: 'Mixed Inpaint (Lineart + Context)' },
+                              { value: 'full_lineart', label: 'Full Lineart Pair' },
+                            ]}
+                          />
+                          <SelectInput
+                            label="Mask Mode"
+                            className="pt-2"
+                            value={dataset.manga_loader?.mask_mode || 'mixed'}
+                            onChange={value =>
+                              setJobConfig(value, `config.process[0].datasets[${i}].manga_loader.mask_mode`)
+                            }
+                            options={[
+                              { value: 'mixed', label: 'Mixed (Brush + Deformed + Patch)' },
+                              { value: 'brush', label: 'Freeform Brush' },
+                              { value: 'deformed_patch', label: 'Deformed 16x16 Patches' },
+                              { value: 'patch', label: 'Clean 16x16 Patches' },
+                            ]}
+                          />
+                          <NumberInput
+                            label="Full Lineart Prob"
+                            className="pt-2"
+                            value={dataset.manga_loader?.full_lineart_prob ?? 0.0}
+                            onChange={value =>
+                              setJobConfig(
+                                value,
+                                `config.process[0].datasets[${i}].manga_loader.full_lineart_prob`,
+                              )
+                            }
+                            placeholder="0.0"
+                            min={0}
+                            max={1}
+                          />
+                        </div>
+                        <div>
+                          <NumberInput
+                            label="Crops Per Page"
+                            value={dataset.manga_loader?.crops_per_page ?? 2}
+                            onChange={value =>
+                              setJobConfig(value, `config.process[0].datasets[${i}].manga_loader.crops_per_page`)
+                            }
+                            placeholder="2"
+                            min={1}
+                          />
+                          <NumberInput
+                            label="JPEG Denoiser Strength"
+                            className="pt-2"
+                            value={dataset.manga_loader?.denoiser_strength ?? 1.0}
+                            onChange={value =>
+                              setJobConfig(
+                                value,
+                                `config.process[0].datasets[${i}].manga_loader.denoiser_strength`,
+                              )
+                            }
+                            placeholder="1.0"
+                            min={0}
+                            max={1}
+                          />
+                          <SelectInput
+                            label="Output Channels"
+                            className="pt-2"
+                            value={String(dataset.manga_loader?.out_channels ?? 3)}
+                            onChange={value =>
+                              setJobConfig(
+                                Number(value),
+                                `config.process[0].datasets[${i}].manga_loader.out_channels`,
+                              )
+                            }
+                            options={[
+                              { value: '3', label: '3-Channel Grayscale (VAE default)' },
+                              { value: '1', label: '1-Channel Grayscale' },
+                            ]}
+                          />
+                        </div>
+                        <div>
+                          <FormGroup label="Options">
+                            <Checkbox
+                              label="Force Grayscale Pair"
+                              checked={dataset.manga_loader?.force_grayscale ?? true}
+                              onChange={value =>
+                                setJobConfig(
+                                  value,
+                                  `config.process[0].datasets[${i}].manga_loader.force_grayscale`,
+                                )
+                              }
+                            />
+                            <Checkbox
+                              label="Auto Lineart Levels"
+                              checked={dataset.manga_loader?.auto_levels ?? true}
+                              onChange={value =>
+                                setJobConfig(value, `config.process[0].datasets[${i}].manga_loader.auto_levels`)
+                              }
+                            />
+                            <Checkbox
+                              label="Use Inpaint Mask for Loss"
+                              checked={dataset.manga_loader?.use_mask_as_loss_mask ?? false}
+                              onChange={value =>
+                                setJobConfig(
+                                  value,
+                                  `config.process[0].datasets[${i}].manga_loader.use_mask_as_loss_mask`,
+                                )
+                              }
+                            />
+                            <Checkbox
+                              label="Enable Post-Filter"
+                              checked={dataset.manga_loader?.enable_post_filter ?? false}
+                              onChange={value =>
+                                setJobConfig(
+                                  value,
+                                  `config.process[0].datasets[${i}].manga_loader.enable_post_filter`,
+                                )
+                              }
+                            />
+                          </FormGroup>
+                        </div>
+                      </div>
+                      <p className="text-xs text-gray-400 mt-2">
+                        Leave Default Caption empty to randomly sample from the built-in 50 vague screentone prompts,
+                        or customize <code className="text-gray-300">manga_loader.prompts</code> in the Advanced YAML editor.
+                      </p>
+                    </div>
+                  )}
                 </div>
               ))}
               <button

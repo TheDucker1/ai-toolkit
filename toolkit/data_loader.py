@@ -829,6 +829,19 @@ def get_dataloader_from_datasets(
             for x in split_configs:
                 dataset_config_list.append(DatasetConfig(**x))
 
+    dataset_types = {config.type for config in dataset_config_list}
+    if dataset_types == {'manga_screentone'}:
+        from toolkit.manga_dataloader import build_manga_screentone_dataloader
+        return build_manga_screentone_dataloader(
+            dataset_config_list,
+            batch_size=batch_size,
+            sd=sd,
+        )
+    if 'manga_screentone' in dataset_types:
+        raise ValueError(
+            "Cannot mix 'manga_screentone' and 'image' dataset types in the same dataloader."
+        )
+
     for config in dataset_config_list:
         if config.type != 'image':
             raise ValueError(f"invalid dataset type: {config.type}")

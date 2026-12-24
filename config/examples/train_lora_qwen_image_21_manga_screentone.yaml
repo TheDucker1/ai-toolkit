@@ -1,0 +1,94 @@
+---
+job: extension
+config:
+  name: "qwen_image_21_manga_screentone_v1"
+  process:
+    - type: 'sd_trainer'
+      training_folder: "output"
+      device: cuda:0
+      network:
+        type: "lora"
+        linear: 16
+        linear_alpha: 16
+      save:
+        dtype: float16
+        save_every: 250
+        max_step_saves_to_keep: 4
+        push_to_hub: false
+      datasets:
+        - type: "manga_screentone"
+          folder_path: "/path/to/mangads_flat"  # FOLDER/IMAGE or flat IMAGE directory
+          resolution: [ 512 ]                   # base bucket area (512^2), divisible by 32
+          caption_dropout_rate: 0.05
+          flip_x: false
+          flip_y: false
+          num_workers: 2
+          manga_loader:
+            # --- Processing ---
+            bucket_step: 32                     # 32 satisfies Qwen-Image 2.1 / Wan2.1 VAE + 16x16 patches
+            max_aspect_ratio: 2.0
+            bucket_mode: "random_fitting"       # "random_fitting" | "closest_aspect"
+            crops_per_page: 2
+            max_crop_retries: 4
+            denoiser_tile_size: 256
+            denoiser_strength: 1.0
+            line_patch_size: 512
+            line_stride: 384
+            auto_levels: true
+            use_amp: true
+            # --- Draft Pre-Filter (and optional Post-Filter) ---
+            pre_filter: "vit_small_plus"        # "vit_small_plus" | "histogram" | "none"
+            draft_filter_mode: "dense"          # "dense" | "head"
+            draft_min_mean_change: 0.10
+            draft_accept_thresh: 0.92
+            enable_post_filter: false
+            # --- Pair Generation ---
+            force_grayscale: true               # default grayscale pair
+            out_channels: 3                     # 3-channel grayscale for 3-channel VAEs (or 1)
+            pair_mode: "inpaint"                # "inpaint" | "full_lineart"
+            full_lineart_prob: 0.0              # 0.0 = always masked inpaint, 0.2 = 20% full lineart, 1.0 = always full lineart
+            mask_mode: "mixed"                  # "mixed" (40% brush, 40% deformed_patch, 20% patch) | "brush" | "deformed_patch" | "patch"
+            mask_patch_size: 16
+            mask_ratio_range: [0.15, 0.50]
+            min_masked_change: 0.05
+            max_mask_retries: 8
+            use_mask_as_loss_mask: false        # set true to focus loss on the masked region (uses mask_min_value)
+            # --- Prompts ---
+            # Omit `prompts` to use the built-in 50 vague screentone/manga completion prompts,
+            # or provide a list of strings / path to a .txt file (one prompt per line).
+            # prompts:
+            #   - "Fill in the screentone"
+            #   - "Complete the screentone"
+            seed: 42
+      train:
+        batch_size: 2
+        steps: 2000
+        gradient_accumulation_steps: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: "flowmatch"
+        optimizer: "adamw8bit"
+        lr: 1e-4
+        dtype: bf16
+      model:
+        name_or_path: "Qwen/Qwen-Image-2.1"
+        arch: "qwen_image_21"
+        quantize: true
+        quantize_te: true
+        low_vram: true
+      sample:
+        sampler: "flowmatch"
+        sample_every: 250
+        width: 512
+        height: 512
+        prompts:
+          - "Fill in the screentone"
+        neg: ""
+        seed: 42
+        walk_seed: true
+        guidance_scale: 4
+        sample_steps: 25
+meta:
+  name: "[name]"
+  version: '1.0'
