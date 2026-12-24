@@ -79,7 +79,7 @@ config:
         quantize: true
         qtype: "convrot8"
         quantize_te: true
-        qtype_te: "convrot8"
+        qtype_te: "convrot4"
         low_vram: true
         layer_offloading: false
       sample:
