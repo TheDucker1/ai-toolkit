@@ -132,13 +132,14 @@ def test_gpu_pipeline_inpaint_and_full_lineart():
     trigger_dataloader_setup_epoch(loader)
     batch.cleanup()
 
-    # 2. Full lineart + 1-channel grayscale + histogram pre-filter check
+    # 2. Full lineart + 1-channel grayscale + histogram pre-filter + manga_round_robin diversity check
     raw_ds_1ch = {
         "type": "manga_screentone",
         "folder_path": str(root),
         "resolution": [512],
         "num_workers": 0,
         "manga_loader": {
+            "sampling_mode": "manga_round_robin",
             "pre_filter": "histogram",
             "pair_mode": "full_lineart",
             "force_grayscale": True,
@@ -149,14 +150,16 @@ def test_gpu_pipeline_inpaint_and_full_lineart():
         },
     }
     loader_1ch = get_dataloader_from_datasets([raw_ds_1ch], batch_size=1, sd=None)
-    batch2: DataLoaderBatchDTO = next(iter(loader_1ch))
-    assert batch2.tensor.shape[1] == 1 and batch2.control_tensor.shape[1] == 1
-    assert batch2.mask_tensor is None
-    print(
-        f"[PASS] Full-lineart 1ch-grayscale batch: shape={tuple(batch2.tensor.shape)}, "
-        f"caption={batch2.get_caption_list()}"
-    )
-    batch2.cleanup()
+    it2 = iter(loader_1ch)
+    seen_folders = []
+    for _ in range(5):
+        b = next(it2)
+        assert b.tensor.shape[1] == 1 and b.control_tensor.shape[1] == 1
+        assert b.mask_tensor is None
+        seen_folders.append(Path(b.file_items[0].path).parent.name)
+        b.cleanup()
+    assert len(set(seen_folders)) == 5, f"Expected 5 distinct manga folders in round-robin, got {seen_folders}"
+    print(f"[PASS] Full-lineart 1ch-grayscale + manga_round_robin (5 distinct manga): {seen_folders}")
 
 
 if __name__ == "__main__":

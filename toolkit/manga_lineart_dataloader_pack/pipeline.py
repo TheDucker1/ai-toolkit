@@ -41,24 +41,31 @@ class RawMangaPageDataset(Dataset):
         if not self.root.is_dir():
             raise FileNotFoundError(f"Dataset root not found: {self.root}")
         self.paths: List[Path] = []
+        self.folder_to_paths: Dict[str, List[Path]] = {}
         if recursive:
             for folder in sorted(p for p in self.root.iterdir() if p.is_dir()):
-                for f in sorted(folder.iterdir()):
-                    if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
-                        self.paths.append(f)
+                folder_imgs = [
+                    f for f in sorted(folder.iterdir())
+                    if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
+                ]
+                if folder_imgs:
+                    self.folder_to_paths[folder.name] = folder_imgs
+                    self.paths.extend(folder_imgs)
         if not self.paths:
             # Fallback to flat directory of images
             self.paths = sorted(
                 f for f in self.root.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
             )
+            if self.paths:
+                self.folder_to_paths[self.root.name] = list(self.paths)
         if not self.paths:
             raise ValueError(f"No images found under {self.root}")
 
     def __len__(self) -> int:
         return len(self.paths)
 
-    def __getitem__(self, idx: int) -> Dict[str, object]:
-        path = self.paths[idx]
+    @staticmethod
+    def load_page(path: Path) -> Dict[str, object]:
         with Image.open(path) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
             rgb = np.array(im, dtype=np.uint8, copy=True)
@@ -68,6 +75,9 @@ class RawMangaPageDataset(Dataset):
             "folder": path.parent.name,
             "stem": path.stem,
         }
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        return self.load_page(self.paths[idx])
 
 
 def _identity_collate(items):
@@ -97,6 +107,8 @@ class OnTheFlyMangaLineartLoader:
         bucket_mode: str = "random_fitting",
         crops_per_page: int = 1,
         max_crop_retries: int = 4,
+        sampling_mode: Literal["manga_round_robin", "flat"] = "manga_round_robin",
+        max_pages_per_manga_hit: int = 8,
         device: Union[str, torch.device] = "cuda",
         out_channels: Literal[1, 3] = 3,
         value_range: Literal["neg1_1", "0_1"] = "neg1_1",
@@ -140,6 +152,8 @@ class OnTheFlyMangaLineartLoader:
         self.bucket_mode = bucket_mode
         self.crops_per_page = crops_per_page
         self.max_crop_retries = max_crop_retries
+        self.sampling_mode = sampling_mode
+        self.max_pages_per_manga_hit = max(1, int(max_pages_per_manga_hit))
         self.device = torch.device(device)
         self.out_channels = out_channels
         self.value_range = value_range
@@ -514,10 +528,70 @@ class OnTheFlyMangaLineartLoader:
             "metrics": [x["metrics"] for x in items],
         }
 
+    def _iter_manga_round_robin(self, rng: random.Random) -> Iterator[Dict[str, object]]:
+        """Visit every manga folder in shuffled order, drawing random pages until a hit."""
+        bucket_queues: Dict[Tuple[int, int], List[dict]] = defaultdict(list)
+        manga_names = list(self.dataset.folder_to_paths.keys())
+        if self.shuffle:
+            rng.shuffle(manga_names)
+
+        for manga in manga_names:
+            pages = list(self.dataset.folder_to_paths[manga])
+            if self.shuffle:
+                rng.shuffle(pages)
+
+            hits = 0
+            max_tries = min(len(pages), self.max_pages_per_manga_hit * max(1, self.crops_per_page))
+            for page_path in pages[:max_tries]:
+                try:
+                    page = self.dataset.load_page(page_path)
+                except Exception:
+                    self.stats["page_decode_error"] += 1
+                    continue
+                rgb_u8 = page["rgb"]
+                H, W, _ = rgb_u8.shape
+                bucket = select_bucket(H, W, self.buckets, rng, mode=self.bucket_mode)
+                result = self._process_one_crop(rgb_u8, bucket, rng)
+                if result is None:
+                    continue
+                target_u8, line_u8, pixel_mask, patch_mask, metrics = result
+                q = bucket_queues[bucket]
+                q.append(
+                    {
+                        "target_u8": target_u8,
+                        "line_u8": line_u8,
+                        "pixel_mask": pixel_mask,
+                        "patch_mask": patch_mask,
+                        "path": page["path"],
+                        "folder": page["folder"],
+                        "metrics": metrics,
+                    }
+                )
+                hits += 1
+                if len(q) >= self.batch_size:
+                    batch_items = q[: self.batch_size]
+                    bucket_queues[bucket] = q[self.batch_size :]
+                    yield self._pack_batch(bucket, batch_items)
+                if hits >= self.crops_per_page:
+                    break
+
+            if hits == 0:
+                self.stats["manga_exhausted"] += 1
+
+        if not self.drop_last:
+            for bucket, q in bucket_queues.items():
+                if q:
+                    yield self._pack_batch(bucket, q)
+
     def __iter__(self) -> Iterator[Dict[str, object]]:
         rng = random.Random(self.seed + self._epoch)
         self._epoch += 1
         self.stats.clear()
+
+        if self.sampling_mode == "manga_round_robin" and len(self.dataset.folder_to_paths) > 1:
+            yield from self._iter_manga_round_robin(rng)
+            return
+
         cpu_loader = DataLoader(
             self.dataset,
             batch_size=1,

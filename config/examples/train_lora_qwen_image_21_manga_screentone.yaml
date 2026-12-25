@@ -8,8 +8,11 @@ config:
       device: cuda:0
       network:
         type: "lora"
-        linear: 64
-        linear_alpha: 64
+        linear: 32
+        linear_alpha: 16
+        network_kwargs:
+          only_if_contains:
+            - "transformer_blocks."
       save:
         dtype: bf16
         save_every: 250
@@ -28,7 +31,9 @@ config:
             bucket_step: 32                     # 32 satisfies Qwen-Image 2.1 / Wan2.1 VAE + 16x16 patches
             max_aspect_ratio: 2.0
             bucket_mode: "random_fitting"       # "random_fitting" | "closest_aspect"
-            crops_per_page: 2
+            sampling_mode: "manga_round_robin"  # "manga_round_robin" (1 hit per manga) | "flat"
+            max_pages_per_manga_hit: 8
+            crops_per_page: 1
             max_crop_retries: 4
             denoiser_tile_size: 256
             denoiser_strength: 1.0
@@ -70,6 +75,9 @@ config:
         noise_scheduler: "flowmatch"
         optimizer: "automagic5"
         lr: 1e-6
+        optimizer_params:
+          max_lr: 1e-4
+          weight_decay: 1e-4
         dtype: bf16
         unload_text_encoder: false
         cache_text_embeddings: false

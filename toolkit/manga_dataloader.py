@@ -332,7 +332,8 @@ class MangaScreentoneDataLoader:
 
         print_acc(
             f"Initializing MangaScreentoneDataLoader: root={root}, batch_size={self.batch_size}, "
-            f"base_res={base_res}, step={bucket_step}, pre_filter={cfg.get('pre_filter', 'vit_small_plus')}, "
+            f"base_res={base_res}, step={bucket_step}, sampling={cfg.get('sampling_mode', 'manga_round_robin')}, "
+            f"pre_filter={cfg.get('pre_filter', 'vit_small_plus')}, "
             f"grayscale={force_grayscale}, channels={out_channels}, pair_mode={pair_mode} "
             f"(full_lineart_prob={full_lineart_prob}), prompts={len(self.prompts)}"
         )
@@ -347,6 +348,8 @@ class MangaScreentoneDataLoader:
             bucket_mode=str(cfg.get("bucket_mode", "random_fitting")),
             crops_per_page=int(cfg.get("crops_per_page", 1)),
             max_crop_retries=int(cfg.get("max_crop_retries", 4)),
+            sampling_mode=str(cfg.get("sampling_mode", "manga_round_robin")),
+            max_pages_per_manga_hit=int(cfg.get("max_pages_per_manga_hit", 8)),
             device=loader_device,
             out_channels=out_channels,
             value_range="0_1",  # we rescale target -> [-1, 1] and keep control -> [0, 1]
@@ -390,7 +393,10 @@ class MangaScreentoneDataLoader:
         pass
 
     def __len__(self) -> int:
-        total_crops = len(self.loader.dataset) * max(1, self.loader.crops_per_page)
+        if self.loader.sampling_mode == "manga_round_robin" and len(self.loader.dataset.folder_to_paths) > 1:
+            total_crops = len(self.loader.dataset.folder_to_paths) * max(1, self.loader.crops_per_page)
+        else:
+            total_crops = len(self.loader.dataset) * max(1, self.loader.crops_per_page)
         return max(1, total_crops // max(1, self.batch_size))
 
     def _sample_caption(self, rng: random.Random) -> str:
