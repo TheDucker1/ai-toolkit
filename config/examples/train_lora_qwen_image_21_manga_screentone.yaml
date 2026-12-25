@@ -13,6 +13,9 @@ config:
         network_kwargs:
           only_if_contains:
             - "transformer_blocks."
+          ignore_if_contains:
+            - "to_q"
+            - "to_k"
       save:
         dtype: bf16
         save_every: 250
