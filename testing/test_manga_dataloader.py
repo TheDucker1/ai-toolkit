@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -16,7 +20,10 @@ if str(REPO_ROOT) not in sys.path:
 from toolkit.config_modules import DatasetConfig, preprocess_dataset_raw_config
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
-from toolkit.manga_dataloader import DEFAULT_MANGA_SCREENTONE_PROMPTS
+from toolkit.manga_dataloader import (
+    DEFAULT_MANGA_SCREENTONE_PROMPTS,
+    DEFAULT_RECONSTRUCTION_PROMPTS,
+)
 
 
 def find_manga_dataset_root() -> Path:
@@ -30,13 +37,16 @@ def find_manga_dataset_root() -> Path:
 
 
 def test_prompts():
-    assert len(DEFAULT_MANGA_SCREENTONE_PROMPTS) == 50, len(DEFAULT_MANGA_SCREENTONE_PROMPTS)
+    assert len(DEFAULT_MANGA_SCREENTONE_PROMPTS) >= 75, len(DEFAULT_MANGA_SCREENTONE_PROMPTS)
     word_counts = [len(p.split()) for p in DEFAULT_MANGA_SCREENTONE_PROMPTS]
     assert min(word_counts) <= 3, f"Expected short prompts, min={min(word_counts)}"
     assert max(word_counts) >= 15, f"Expected longer prompts, max={max(word_counts)}"
-    assert len(set(DEFAULT_MANGA_SCREENTONE_PROMPTS)) == 50, "Prompts should be unique"
-    print(f"[PASS] Prompt bank: {len(DEFAULT_MANGA_SCREENTONE_PROMPTS)} unique prompts "
-          f"(word length range: {min(word_counts)}..{max(word_counts)})")
+    assert len(set(DEFAULT_MANGA_SCREENTONE_PROMPTS)) == len(DEFAULT_MANGA_SCREENTONE_PROMPTS), "Prompts should be unique"
+    assert len(DEFAULT_RECONSTRUCTION_PROMPTS) >= 20
+    assert len(set(DEFAULT_RECONSTRUCTION_PROMPTS)) == len(DEFAULT_RECONSTRUCTION_PROMPTS)
+    print(f"[PASS] Prompt pools: {len(DEFAULT_MANGA_SCREENTONE_PROMPTS)} screentone prompts "
+          f"(words: {min(word_counts)}..{max(word_counts)}) + "
+          f"{len(DEFAULT_RECONSTRUCTION_PROMPTS)} reconstruction prompts")
 
 
 def test_example_yaml_parses():
@@ -160,6 +170,68 @@ def test_gpu_pipeline_inpaint_and_full_lineart():
         b.cleanup()
     assert len(set(seen_folders)) == 5, f"Expected 5 distinct manga folders in round-robin, got {seen_folders}"
     print(f"[PASS] Full-lineart 1ch-grayscale + manga_round_robin (5 distinct manga): {seen_folders}")
+
+    # 3. Mixed pipeline check: Manga Screentone + I2I Reconstruction + NHR-Edit interleaving
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        (tmp / "src").mkdir()
+        (tmp / "dst").mkdir()
+        with (tmp / "metadata.jsonl").open("w", encoding="utf-8") as mf:
+            for k in range(6):
+                # Distinct RGB color images to verify NHR-Edit stays RGB while manga stays grayscale
+                src_arr = np.full((512, 640, 3), [30 + 20 * k, 120, 200], dtype=np.uint8)
+                dst_arr = src_arr.copy()
+                dst_arr[100:250, 100:250] = [220, 40, 40]
+                Image.fromarray(src_arr).save(tmp / "src" / f"{k:04d}.png")
+                Image.fromarray(dst_arr).save(tmp / "dst" / f"{k:04d}.png")
+                mf.write(json.dumps({
+                    "src": f"src/{k:04d}.png",
+                    "dst": f"dst/{k:04d}.png",
+                    "instruction": f"Add a red square #{k}",
+                    "augmented_instructions": [f"Paint a red box #{k}"],
+                    "category": "add_object",
+                }) + "\n")
+
+        raw_mixed = {
+            "type": "manga_screentone",
+            "folder_path": str(root),
+            "resolution": [512],
+            "num_workers": 0,
+            "manga_loader": {
+                "sampling_mode": "manga_round_robin",
+                "pre_filter": "histogram",
+                "force_grayscale": True,
+                "out_channels": 3,
+                "reconstruct_prob": 0.35,
+                "reconstruct_include_lineart": False,
+                "nhr_edit_prob": 0.35,
+                "nhr_edit_path": str(tmp),
+                "crops_per_page": 1,
+                "device": device,
+                "seed": 7,
+            },
+        }
+        mixed_loader = get_dataloader_from_datasets([raw_mixed], batch_size=1, sd=None)
+        it_mix = iter(mixed_loader)
+        sources = set()
+        for _ in range(25):
+            bm = next(it_mix)
+            src_kind = bm.file_items[0].metrics.get("source")
+            sources.add(src_kind)
+            if src_kind in ("reconstruct_manga", "reconstruct_lineart"):
+                # Reconstruction must have input == target (after [-1, 1] -> [0, 1])
+                tgt_01 = (bm.tensor + 1.0) * 0.5
+                assert torch.allclose(tgt_01, bm.control_tensor, atol=1e-5)
+                assert bm.get_caption_list()[0] in DEFAULT_RECONSTRUCTION_PROMPTS
+            elif src_kind == "nhr_edit":
+                # NHR-Edit must preserve RGB color (R != G)
+                assert not torch.allclose(bm.control_tensor[:, 0], bm.control_tensor[:, 1], atol=1e-3)
+                assert "red" in bm.get_caption_list()[0].lower()
+            bm.cleanup()
+        assert "nhr_edit" in sources, f"Missing nhr_edit in {sources}"
+        assert "manga_screentone" in sources, f"Missing manga_screentone in {sources}"
+        assert ("reconstruct_manga" in sources or "reconstruct_lineart" in sources), f"Missing reconstruct in {sources}"
+        print(f"[PASS] Mixed pipeline sources verified: {sorted(sources)}")
 
 
 if __name__ == "__main__":

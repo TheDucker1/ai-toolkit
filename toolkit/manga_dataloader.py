@@ -1,37 +1,34 @@
-"""Custom on-the-fly Manga Screentone DataLoader adapter for AI Toolkit.
+"""Custom on-the-fly Manga Screentone + Reconstruction + NHR-Edit DataLoader for AI Toolkit.
 
-Wraps ``toolkit.manga_lineart_dataloader_pack.OnTheFlyMangaLineartLoader`` so it
-plugs directly into AI Toolkit's training loop (Qwen-Image 2.1, Qwen-Image-Edit,
-FLUX Kontext, and any other control/edit diffusion model) via ``DataLoaderBatchDTO``.
+Wraps ``toolkit.manga_lineart_dataloader_pack.OnTheFlyMangaLineartLoader`` and
+optionally interleaves:
+  1. On-the-fly Manga Screentone inpainting / full-lineart pairs (3-channel grayscale)
+  2. On-the-fly I2I Reconstruction pairs (both finished manga -> manga AND lineart -> lineart
+     with keep-unchanged prompts, preventing unconditional screentone hallucination)
+  3. General instruction-editing pairs from a prepared ``iitolstykh/NHR-Edit`` subset
+     (full RGB, bucket-aligned, with diverse edit instructions)
 
-Key behaviors:
-  - Runs the full on-the-fly pipeline: CSP JPEG denoiser -> aspect-ratio bucket crop
-    -> DINOv3 ViT-S+/16 drafting pre-filter (or histogram / none) -> erika.pth lineart
-    extraction -> mixed inpainting mask pair (or full lineart pair).
-  - Defaults to grayscale pairs converted to 3-channel grayscale ``(3, H, W)`` so
-    standard 3-channel VAEs work out of the box (configurable via ``force_grayscale``
-    and ``out_channels``).
-  - Emits ``batch.tensor`` (target ground-truth screentone) in ``[-1, 1]`` and
-    ``batch.control_tensor`` (input partial lineart + screentone context) in ``[0, 1]``,
-    matching AI Toolkit's exact conventions.
-  - Samples intentionally vague, varying-length screentone/manga completion prompts
-    so the model generalizes without overfitting to specific scene descriptions.
+All mixing ratios (``nhr_edit_prob``, ``reconstruct_prob``, ``full_lineart_prob``) are
+configurable directly in YAML or the Colab notebook.
 """
 
 from __future__ import annotations
 
-import os
+import json
 import random
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
+import numpy as np
 import torch
+from PIL import Image, ImageOps
 
 from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 from toolkit.manga_lineart_dataloader_pack import (
     OnTheFlyMangaLineartLoader,
     PatchFilterConfig,
     make_qwen_buckets,
+    select_bucket,
 )
 from toolkit.print import print_acc
 
@@ -40,7 +37,7 @@ if TYPE_CHECKING:
     from toolkit.stable_diffusion_model import StableDiffusion
 
 
-# 50 intentionally vague, varying-length prompts centered on screentone & manga completion.
+# 80 intentionally vague, varying-length prompts centered on screentone & manga completion.
 # Deliberately omits scene/character/pattern specifics so the model generalizes across
 # any manga page and relies on the visual lineart + surrounding screentone context.
 DEFAULT_MANGA_SCREENTONE_PROMPTS: Tuple[str, ...] = (
@@ -60,6 +57,11 @@ DEFAULT_MANGA_SCREENTONE_PROMPTS: Tuple[str, ...] = (
     "Restore the screentone",
     "Inpaint the screentone",
     "Shade with screentone",
+    "Apply manga tones",
+    "Finish the toning",
+    "Complete the toning",
+    "Fill the manga tones",
+    "Tone this manga",
     # Short commands (5-8 words)
     "Finish the manga lineart with screentone",
     "Fill in the missing manga screentone",
@@ -76,6 +78,16 @@ DEFAULT_MANGA_SCREENTONE_PROMPTS: Tuple[str, ...] = (
     "Apply halftone screentone to the manga",
     "Turn the raw lineart into toned manga",
     "Fill in the unshaded manga lineart",
+    "Add natural screentone to this manga",
+    "Complete the black and white screentone",
+    "Fill in missing tones on the page",
+    "Shade the bare manga lineart naturally",
+    "Restore missing screentone on the lineart",
+    "Apply consistent screentone to the manga",
+    "Finish inking and toning the manga",
+    "Add monochrome screentone to the lineart",
+    "Fill the untoned parts with screentone",
+    "Complete the halftone shading on this page",
     # Medium natural instructions (9-15 words)
     "Fill in the missing screentone on this manga page naturally.",
     "Complete the unfinished manga lineart by adding matching screentone.",
@@ -87,7 +99,17 @@ DEFAULT_MANGA_SCREENTONE_PROMPTS: Tuple[str, ...] = (
     "Finish the manga illustration by adding consistent grayscale screentone.",
     "Apply manga screentone to the untoned regions while preserving the lineart.",
     "Complete the screentone work on this monochrome manga drawing.",
-    # Slightly longer / varied phrasing (15-24 words)
+    "Render the missing manga screentone cleanly over the unfinished lineart.",
+    "Fill in all blank lineart areas with natural black and white screentone.",
+    "Add matching screentone, gradients, and fills to finish this manga page.",
+    "Complete the shading and screentone on the untoned parts of the artwork.",
+    "Finish the monochrome manga panel by toning the bare lineart sections.",
+    "Apply realistic manga halftone screentone to the unfinished areas of the image.",
+    "Fill in the unshaded regions of this manga with appropriate screentone.",
+    "Complete the grayscale manga artwork by adding screentone to the lineart.",
+    "Restore full manga screentone and shading where only lineart remains.",
+    "Tone the unfinished lineart so it looks like a completed manga page.",
+    # Longer / varied phrasing (15-24 words)
     "Fill in the missing screentone on the unfinished lineart so it blends seamlessly with the surrounding manga artwork.",
     "Complete this black and white manga page by applying appropriate screentone, shading, and fills to the bare lineart.",
     "Finish the manga lineart by adding clean, consistent screentone that matches the overall style and tone of the page.",
@@ -98,14 +120,50 @@ DEFAULT_MANGA_SCREENTONE_PROMPTS: Tuple[str, ...] = (
     "Complete the toning on this manga page, filling in any bare lineart with matching screentone.",
     "Finish the manga by applying screentone to the blank lineart regions.",
     "Inpaint the missing manga screentone and shading so the entire page looks complete.",
+    "Keep the existing ink lines intact and fill in the unfinished regions with matching manga screentone.",
+    "Add balanced grayscale screentone and shading to the untoned areas so the manga panel looks finished.",
+    "Convert the unfinished lineart areas into properly toned manga matching the surrounding style.",
+    "Fill in the missing halftone screentone and solid fills across the bare lineart without changing the drawing.",
+    "Complete the unfinished parts of this monochrome manga page by adding natural screentone throughout.",
 )
 
 
-def load_manga_prompts(
+# 25 diverse I2I reconstruction / identity-preservation prompts (Qwen-Image style).
+DEFAULT_RECONSTRUCTION_PROMPTS: Tuple[str, ...] = (
+    "Keep the image unchanged",
+    "Do not change anything",
+    "Leave the image as is",
+    "Preserve the exact input image",
+    "Reconstruct the input image exactly",
+    "Output the same image without edits",
+    "Keep every detail identical",
+    "Do not edit or alter this image",
+    "Return the original image unchanged",
+    "Make no changes to the image",
+    "Preserve the image without adding or removing anything",
+    "Keep the artwork exactly as it is",
+    "Do not add screentone or modify the image",
+    "Leave the lineart and tones completely untouched",
+    "Reproduce the input image faithfully with no modifications",
+    "Keep the original pixels and appearance intact",
+    "No edits needed, keep the image identical",
+    "Maintain the exact image without any alterations",
+    "Copy the input image without changing anything.",
+    "Keep this image completely unchanged from the input.",
+    "Do not modify the drawing, shading, or tones.",
+    "Preserve every line and pixel of the original image.",
+    "Output the exact same image as the reference.",
+    "Leave everything in the image untouched.",
+    "Keep the image exactly the same.",
+)
+
+
+def load_prompt_pool(
     custom_prompts: Optional[Union[str, Sequence[str]]] = None,
     default_caption: Optional[str] = None,
+    fallback: Sequence[str] = DEFAULT_MANGA_SCREENTONE_PROMPTS,
 ) -> List[str]:
-    """Resolve the prompt pool from config (list, text file path, default_caption, or built-in pool)."""
+    """Resolve a prompt pool from config (list, text file path, default_caption, or fallback)."""
     if custom_prompts is not None:
         if isinstance(custom_prompts, str):
             p = Path(custom_prompts)
@@ -127,11 +185,122 @@ def load_manga_prompts(
     if default_caption is not None and str(default_caption).strip():
         return [str(default_caption).strip()]
 
-    return list(DEFAULT_MANGA_SCREENTONE_PROMPTS)
+    return list(fallback)
+
+
+# Backwards-compatible alias
+load_manga_prompts = load_prompt_pool
+
+
+class NHREditPairDataset:
+    """Loads locally prepared (source, edited, instruction) pairs from NHR-Edit (or any pair folder).
+
+    Expected directory layout (produced by ``scripts/prepare_nhr_edit_subset.py``):
+      ``root/metadata.jsonl`` where each line is JSON:
+        ``{"src": "src/000001.png", "dst": "dst/000001.png", "instruction": "...", "augmented_instructions": [...]}``
+    """
+
+    def __init__(
+        self,
+        root: Union[str, Path],
+        buckets: Sequence[Tuple[int, int]],
+        flip_x: bool = False,
+        use_augmented_instructions: bool = True,
+    ):
+        self.root = Path(root)
+        self.buckets = list(buckets)
+        self.flip_x = flip_x
+        self.use_augmented_instructions = use_augmented_instructions
+
+        meta_path = self.root / "metadata.jsonl"
+        if not meta_path.is_file():
+            raise FileNotFoundError(
+                f"NHR-Edit subset metadata not found at {meta_path}. "
+                f"Run scripts/prepare_nhr_edit_subset.py first."
+            )
+
+        self.entries: List[Dict[str, object]] = []
+        with meta_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                src_p = self.root / rec["src"]
+                dst_p = self.root / rec["dst"]
+                if src_p.is_file() and dst_p.is_file():
+                    instrs: List[str] = []
+                    main_inst = str(rec.get("instruction") or rec.get("edit_instruction") or "").strip()
+                    if main_inst:
+                        instrs.append(main_inst)
+                    if use_augmented_instructions:
+                        aug = rec.get("augmented_instructions") or []
+                        if isinstance(aug, list):
+                            for a in aug:
+                                s = str(a).strip()
+                                if s and s not in instrs:
+                                    instrs.append(s)
+                    if instrs:
+                        self.entries.append(
+                            {
+                                "src": src_p,
+                                "dst": dst_p,
+                                "instructions": instrs,
+                                "category": rec.get("category", ""),
+                            }
+                        )
+        if not self.entries:
+            raise ValueError(f"No valid NHR-Edit pairs found under {self.root}")
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    @staticmethod
+    def _resize_center_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+        w, h = img.size
+        scale = max(target_w / max(w, 1), target_h / max(h, 1))
+        nw, nh = max(target_w, int(round(w * scale))), max(target_h, int(round(h * scale)))
+        if (nw, nh) != (w, h):
+            img = img.resize((nw, nh), Image.Resampling.BICUBIC)
+        left = (nw - target_w) // 2
+        top = (nh - target_h) // 2
+        return img.crop((left, top, left + target_w, top + target_h))
+
+    def load_sample(
+        self,
+        entry: Dict[str, object],
+        rng: random.Random,
+        forced_bucket: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, int], str, str]:
+        """Return (target_neg1_1, control_01, (bh, bw), caption, dst_path)."""
+        with Image.open(entry["src"]) as im_s:
+            im_s = ImageOps.exif_transpose(im_s).convert("RGB")
+        with Image.open(entry["dst"]) as im_d:
+            im_d = ImageOps.exif_transpose(im_d).convert("RGB")
+
+        if forced_bucket is not None:
+            bh, bw = forced_bucket
+        else:
+            bh, bw = select_bucket(im_d.height, im_d.width, self.buckets, rng, mode="closest_aspect")
+
+        im_s = self._resize_center_crop(im_s, bw, bh)
+        im_d = self._resize_center_crop(im_d, bw, bh)
+
+        if self.flip_x and rng.random() < 0.5:
+            im_s = im_s.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            im_d = im_d.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+        arr_s = np.asarray(im_s, dtype=np.float32) / 255.0  # [0, 1]
+        arr_d = np.asarray(im_d, dtype=np.float32) / 127.5 - 1.0  # [-1, 1]
+
+        ctrl_t = torch.from_numpy(arr_s).permute(2, 0, 1).contiguous()
+        tgt_t = torch.from_numpy(arr_d).permute(2, 0, 1).contiguous()
+        caption = rng.choice(entry["instructions"])
+        return tgt_t, ctrl_t, (bh, bw), caption, str(entry["dst"])
 
 
 class MangaFileItemDTO:
-    """Lightweight FileItemDTO-compatible record for on-the-fly manga screentone batches."""
+    """Lightweight FileItemDTO-compatible record for on-the-fly manga / edit batches."""
 
     def __init__(
         self,
@@ -219,7 +388,7 @@ class MangaFileItemDTO:
 
 
 class MangaScreentoneDataLoader:
-    """AI Toolkit-compatible DataLoader wrapping OnTheFlyMangaLineartLoader.
+    """AI Toolkit-compatible DataLoader mixing Manga Screentone, I2I Reconstruction, and NHR-Edit.
 
     Yields ``DataLoaderBatchDTO`` instances on every iteration step. Supports
     multiple epochs (advancing seeds each epoch) and ``trigger_dataloader_setup_epoch``.
@@ -253,7 +422,6 @@ class MangaScreentoneDataLoader:
         if sd is not None and hasattr(sd, "get_bucket_divisibility"):
             try:
                 model_div = int(sd.get_bucket_divisibility())
-                # Ensure divisible by 16 (required by erika.pth & DINOv3 patch_size=16)
                 default_step = max(16, model_div)
                 if default_step % 16 != 0:
                     default_step = ((default_step + 15) // 16) * 16
@@ -279,11 +447,9 @@ class MangaScreentoneDataLoader:
         if out_channels not in (1, 3):
             raise ValueError(f"manga_loader.out_channels must be 1 or 3, got {out_channels}")
 
-        # Mask ratio range
         raw_ratio = cfg.get("mask_ratio_range", (0.15, 0.50))
         mask_ratio_range = (float(raw_ratio[0]), float(raw_ratio[1]))
 
-        # Optional custom buckets list [[H, W], ...], or union across multiple resolutions
         raw_buckets = cfg.get("buckets", None)
         buckets: Optional[List[Tuple[int, int]]] = None
         if raw_buckets is not None:
@@ -299,11 +465,9 @@ class MangaScreentoneDataLoader:
                 )
             buckets = sorted(bucket_set, key=lambda hw: (hw[0] * hw[1], hw[1] / hw[0], hw[0]))
 
-        # Optional PatchFilterConfig overrides for histogram pre-filter / post-filter
         filter_cfg_dict = cfg.get("filter_config", None)
         filter_config = PatchFilterConfig(**filter_cfg_dict) if isinstance(filter_cfg_dict, dict) else None
 
-        # Pair mode: "inpaint" (default), "full_lineart", or explicit full_lineart_prob
         pair_mode = str(cfg.get("pair_mode", "inpaint")).lower()
         if "full_lineart_prob" in cfg and cfg["full_lineart_prob"] is not None:
             full_lineart_prob = float(cfg["full_lineart_prob"])
@@ -320,30 +484,41 @@ class MangaScreentoneDataLoader:
         self.caption_dropout_rate = float(getattr(dataset_config, "caption_dropout_rate", 0.0))
         self.trigger_word = getattr(dataset_config, "trigger_word", None)
 
-        # Prompt pool
-        self.prompts = load_manga_prompts(
+        # Prompt pools
+        self.prompts = load_prompt_pool(
             custom_prompts=cfg.get("prompts", None),
             default_caption=dataset_config.default_caption,
+            fallback=DEFAULT_MANGA_SCREENTONE_PROMPTS,
         )
+        self.reconstruct_prompts = load_prompt_pool(
+            custom_prompts=cfg.get("reconstruct_prompts", None),
+            default_caption=None,
+            fallback=DEFAULT_RECONSTRUCTION_PROMPTS,
+        )
+
+        # Multi-task mixing ratios
+        self.reconstruct_prob = float(cfg.get("reconstruct_prob", 0.0))
+        self.reconstruct_include_lineart = bool(cfg.get("reconstruct_include_lineart", False))
+        self.nhr_edit_prob = float(cfg.get("nhr_edit_prob", 0.0))
+        self.nhr_edit_path = cfg.get("nhr_edit_path", None)
+        if not (0.0 <= self.reconstruct_prob <= 1.0):
+            raise ValueError(f"reconstruct_prob must be in [0, 1], got {self.reconstruct_prob}")
+        if not (0.0 <= self.nhr_edit_prob <= 1.0):
+            raise ValueError(f"nhr_edit_prob must be in [0, 1], got {self.nhr_edit_prob}")
+        if self.nhr_edit_prob > 0.0 and not self.nhr_edit_path:
+            raise ValueError("nhr_edit_prob > 0 requires manga_loader.nhr_edit_path to be set")
+
         self.prompt_seed = int(cfg.get("seed", 42))
         self._prompt_epoch = 0
 
         num_workers = int(cfg.get("num_workers", dataset_config.num_workers))
-
-        print_acc(
-            f"Initializing MangaScreentoneDataLoader: root={root}, batch_size={self.batch_size}, "
-            f"base_res={base_res}, step={bucket_step}, sampling={cfg.get('sampling_mode', 'manga_round_robin')}, "
-            f"pre_filter={cfg.get('pre_filter', 'vit_small_plus')}, "
-            f"grayscale={force_grayscale}, channels={out_channels}, pair_mode={pair_mode} "
-            f"(full_lineart_prob={full_lineart_prob}), prompts={len(self.prompts)}"
-        )
 
         self.loader = OnTheFlyMangaLineartLoader(
             root=root,
             batch_size=self.batch_size,
             base_res=base_res,
             bucket_step=bucket_step,
-            max_aspect_ratio=float(cfg.get("max_aspect_ratio", 2.0)),
+            max_aspect_ratio=max_aspect_ratio,
             buckets=buckets,
             bucket_mode=str(cfg.get("bucket_mode", "random_fitting")),
             crops_per_page=int(cfg.get("crops_per_page", 1)),
@@ -384,12 +559,32 @@ class MangaScreentoneDataLoader:
             line_weights=cfg.get("line_weights", None),
         )
 
+        # Optional NHR-Edit dataset for general instruction-editing interleaving
+        self.nhr_dataset: Optional[NHREditPairDataset] = None
+        self._nhr_order: List[int] = []
+        self._nhr_cursor: int = 0
+        if self.nhr_edit_path:
+            self.nhr_dataset = NHREditPairDataset(
+                root=self.nhr_edit_path,
+                buckets=self.loader.buckets,
+                flip_x=bool(cfg.get("nhr_flip_x", False)),
+                use_augmented_instructions=bool(cfg.get("nhr_use_augmented_instructions", True)),
+            )
+
+        print_acc(
+            f"Initializing MangaScreentoneDataLoader: root={root}, batch_size={self.batch_size}, "
+            f"base_res={base_res}, step={bucket_step}, sampling={cfg.get('sampling_mode', 'manga_round_robin')}, "
+            f"pre_filter={cfg.get('pre_filter', 'vit_small_plus')}, grayscale={force_grayscale}, "
+            f"channels={out_channels}, pair_mode={pair_mode} (full_lineart_prob={full_lineart_prob}), "
+            f"reconstruct_prob={self.reconstruct_prob}, nhr_edit_prob={self.nhr_edit_prob} "
+            f"(nhr_pairs={len(self.nhr_dataset) if self.nhr_dataset else 0}), prompts={len(self.prompts)}"
+        )
+
         # Expose `.dataset` so helper functions like `trigger_dataloader_setup_epoch`
         # and `get_dataloader_datasets` work seamlessly.
         self.dataset = self
 
     def setup_epoch(self):
-        # Epoch RNG advancement is handled automatically in __iter__
         pass
 
     def __len__(self) -> int:
@@ -399,57 +594,123 @@ class MangaScreentoneDataLoader:
             total_crops = len(self.loader.dataset) * max(1, self.loader.crops_per_page)
         return max(1, total_crops // max(1, self.batch_size))
 
-    def _sample_caption(self, rng: random.Random) -> str:
+    def _sample_caption(self, rng: random.Random, pool: Sequence[str], apply_trigger: bool = True) -> str:
         if self.caption_dropout_rate > 0.0 and rng.random() < self.caption_dropout_rate:
             return ""
-        prompt = rng.choice(self.prompts)
-        if self.trigger_word:
+        prompt = rng.choice(pool)
+        if apply_trigger and self.trigger_word:
             if "[trigger]" in prompt:
                 prompt = prompt.replace("[trigger]", self.trigger_word)
             elif self.trigger_word not in prompt:
                 prompt = f"{self.trigger_word}, {prompt}"
         return prompt
 
+    def _next_nhr_batch(self, rng: random.Random) -> DataLoaderBatchDTO:
+        assert self.nhr_dataset is not None
+        n = len(self.nhr_dataset)
+        file_items: List[MangaFileItemDTO] = []
+        chosen_bucket: Optional[Tuple[int, int]] = None
+
+        for _ in range(self.batch_size):
+            if self._nhr_cursor >= len(self._nhr_order):
+                self._nhr_order = list(range(n))
+                rng.shuffle(self._nhr_order)
+                self._nhr_cursor = 0
+            entry = self.nhr_dataset.entries[self._nhr_order[self._nhr_cursor]]
+            self._nhr_cursor += 1
+            tgt_t, ctrl_t, (bh, bw), caption, dst_path = self.nhr_dataset.load_sample(
+                entry, rng, forced_bucket=chosen_bucket
+            )
+            if chosen_bucket is None:
+                chosen_bucket = (bh, bw)
+            if self.caption_dropout_rate > 0.0 and rng.random() < self.caption_dropout_rate:
+                caption = ""
+            file_items.append(
+                MangaFileItemDTO(
+                    path=dst_path,
+                    dataset_config=self.dataset_config,
+                    tensor=tgt_t,
+                    control_tensor=ctrl_t,
+                    caption=caption,
+                    width=bw,
+                    height=bh,
+                    mask_tensor=None,
+                    te_padding_side=self.te_padding_side,
+                    metrics={"source": "nhr_edit", "category": entry.get("category", "")},
+                )
+            )
+        return DataLoaderBatchDTO(file_items=file_items)
+
     def __iter__(self) -> Iterator[DataLoaderBatchDTO]:
         prompt_rng = random.Random(self.prompt_seed + 100003 * self._prompt_epoch)
         self._prompt_epoch += 1
 
+        # Relative probability that a non-NHR manga item becomes an I2I reconstruction item
+        non_nhr_mass = max(1e-6, 1.0 - self.nhr_edit_prob)
+        effective_reconstruct_prob = min(1.0, self.reconstruct_prob / non_nhr_mass)
+
         for raw_batch in self.loader:
-            # raw_batch["target"] and raw_batch["input"] are (B, C, H, W) float32 in [0, 1]
+            # Interleave NHR-Edit batches at the configured probability without wasting the manga crop
+            while (
+                self.nhr_dataset is not None
+                and self.nhr_edit_prob > 0.0
+                and prompt_rng.random() < self.nhr_edit_prob
+            ):
+                yield self._next_nhr_batch(prompt_rng)
+
+            # raw_batch["target"], raw_batch["input"], raw_batch["lineart"] are (B, C, H, W) float32 in [0, 1]
             targets_01: torch.Tensor = raw_batch["target"]
             inputs_01: torch.Tensor = raw_batch["input"]
+            linearts_01: torch.Tensor = raw_batch["lineart"]
             masks_01: torch.Tensor = raw_batch["mask"]  # (B, 1, H, W) in {0, 1}
             bh, bw = raw_batch["bucket"]
             paths: List[str] = raw_batch["paths"]
             metrics_list: List[dict] = raw_batch["metrics"]
 
-            # AI Toolkit convention:
-            #   batch.tensor         -> [-1, 1] (target image)
-            #   batch.control_tensor -> [ 0, 1] (input / condition image)
-            targets_neg1_1 = targets_01 * 2.0 - 1.0
-
             file_items: List[MangaFileItemDTO] = []
             for idx in range(targets_01.shape[0]):
-                caption = self._sample_caption(prompt_rng)
-                mask_t = None
-                if self.use_mask_as_loss_mask:
-                    # Map [0, 1] -> [mask_min_value, 1.0]
-                    m = masks_01[idx]
-                    mask_t = self.mask_min_value + m * (1.0 - self.mask_min_value)
-
-                item = MangaFileItemDTO(
-                    path=paths[idx],
-                    dataset_config=self.dataset_config,
-                    tensor=targets_neg1_1[idx],
-                    control_tensor=inputs_01[idx],
-                    caption=caption,
-                    width=bw,
-                    height=bh,
-                    mask_tensor=mask_t,
-                    te_padding_side=self.te_padding_side,
-                    metrics=metrics_list[idx] if idx < len(metrics_list) else None,
+                is_reconstruct = (
+                    effective_reconstruct_prob > 0.0
+                    and prompt_rng.random() < effective_reconstruct_prob
                 )
-                file_items.append(item)
+                item_metrics = dict(metrics_list[idx]) if idx < len(metrics_list) else {}
+
+                if is_reconstruct:
+                    # 50/50 reconstruct finished manga vs reconstruct raw lineart (breaks unconditional screentone bias!)
+                    if self.reconstruct_include_lineart and prompt_rng.random() < 0.5:
+                        src_01 = linearts_01[idx]
+                        item_metrics["source"] = "reconstruct_lineart"
+                    else:
+                        src_01 = targets_01[idx]
+                        item_metrics["source"] = "reconstruct_manga"
+                    ctrl_t = src_01
+                    tgt_t = src_01 * 2.0 - 1.0
+                    caption = self._sample_caption(prompt_rng, self.reconstruct_prompts, apply_trigger=False)
+                    mask_t = torch.ones((1, bh, bw), dtype=torch.float32) if self.use_mask_as_loss_mask else None
+                else:
+                    ctrl_t = inputs_01[idx]
+                    tgt_t = targets_01[idx] * 2.0 - 1.0
+                    caption = self._sample_caption(prompt_rng, self.prompts, apply_trigger=True)
+                    item_metrics["source"] = "manga_screentone"
+                    mask_t = None
+                    if self.use_mask_as_loss_mask:
+                        m = masks_01[idx]
+                        mask_t = self.mask_min_value + m * (1.0 - self.mask_min_value)
+
+                file_items.append(
+                    MangaFileItemDTO(
+                        path=paths[idx],
+                        dataset_config=self.dataset_config,
+                        tensor=tgt_t,
+                        control_tensor=ctrl_t,
+                        caption=caption,
+                        width=bw,
+                        height=bh,
+                        mask_tensor=mask_t,
+                        te_padding_side=self.te_padding_side,
+                        metrics=item_metrics,
+                    )
+                )
 
             yield DataLoaderBatchDTO(file_items=file_items)
 
@@ -507,4 +768,3 @@ def build_manga_screentone_dataloader(
     if len(loaders) == 1:
         return loaders[0]
     return ChainedMangaScreentoneDataLoader(loaders)
-

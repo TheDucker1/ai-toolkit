@@ -8,8 +8,8 @@ config:
       device: cuda:0
       network:
         type: "lora"
-        linear: 32
-        linear_alpha: 16
+        linear: 128
+        linear_alpha: 256
         network_kwargs:
           only_if_contains:
             - "transformer_blocks."
@@ -61,8 +61,14 @@ config:
             min_masked_change: 0.05
             max_mask_retries: 8
             use_mask_as_loss_mask: false        # set true to focus loss on the masked region (uses mask_min_value)
+            # --- Multi-Task Mixing (I2I Reconstruction + NHR-Edit Interleaving) ---
+            # Set ratios to taste (remaining probability is manga screentone).
+            reconstruct_prob: 0.07              # ~300/4300 steps identity reconstruction (real manga -> real manga)
+            reconstruct_include_lineart: false  # keep false so synthetic erika lineart is never a training target
+            nhr_edit_prob: 0.23                 # ~1000/4300 steps general NHR-Edit pairs (requires nhr_edit_path)
+            nhr_edit_path: null                 # path prepared by scripts/prepare_nhr_edit_subset.py
             # --- Prompts ---
-            # Omit `prompts` to use the built-in 50 vague screentone/manga completion prompts,
+            # Omit `prompts` to use the built-in 80 vague screentone/manga completion prompts,
             # or provide a list of strings / path to a .txt file (one prompt per line).
             # prompts:
             #   - "Fill in the screentone"
@@ -70,8 +76,8 @@ config:
             seed: 42
       train:
         batch_size: 1
-        steps: 3000
-        gradient_accumulation_steps: 2
+        steps: 4300
+        gradient_accumulation_steps: 1
         train_unet: true
         train_text_encoder: false
         gradient_checkpointing: true
@@ -79,7 +85,7 @@ config:
         optimizer: "automagic5"
         lr: 1e-6
         optimizer_params:
-          max_lr: 1e-4
+          max_lr: 5e-4
           weight_decay: 1e-4
         dtype: bf16
         unload_text_encoder: false
