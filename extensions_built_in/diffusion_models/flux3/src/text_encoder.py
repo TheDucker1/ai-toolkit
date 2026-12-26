@@ -67,7 +67,9 @@ class Flux3TextEncoder(Qwen3VLTextEncoder):
         # comfy files drop the tied lm_head; strict load wants the key
         embed = state_dict.get("model.language_model.embed_tokens.weight")
         if embed is not None and "lm_head.weight" not in state_dict:
-            state_dict["lm_head.weight"] = embed
+            state_dict["lm_head.weight"] = embed if embed.is_floating_point() else embed.to(torch.bfloat16)
+        elif "lm_head.weight" in state_dict and not state_dict["lm_head.weight"].is_floating_point():
+            state_dict["lm_head.weight"] = state_dict["lm_head.weight"].to(torch.bfloat16)
         return state_dict
 
     @classmethod
