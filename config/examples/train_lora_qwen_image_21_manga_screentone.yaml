@@ -67,6 +67,10 @@ config:
             reconstruct_include_lineart: false  # keep false so synthetic erika lineart is never a training target
             nhr_edit_prob: 0.23                 # ~1000/4300 steps general NHR-Edit pairs (requires nhr_edit_path)
             nhr_edit_path: null                 # path prepared by scripts/prepare_nhr_edit_subset.py
+            nhr_use_edit_mask_loss: true        # mask NHR-Edit loss to edited region only (ignores background drift)
+            nhr_mask_diff_thresh: 12.0
+            nhr_mask_dilate_radius: 9
+            nhr_mask_min_value: 0.0
             # --- Prompts ---
             # Omit `prompts` to use the built-in 80 vague screentone/manga completion prompts,
             # or provide a list of strings / path to a .txt file (one prompt per line).

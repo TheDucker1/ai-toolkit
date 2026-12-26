@@ -21,7 +21,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple, TYPE_CHECKIN
 
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO
 from toolkit.manga_lineart_dataloader_pack import (
@@ -206,11 +206,19 @@ class NHREditPairDataset:
         buckets: Sequence[Tuple[int, int]],
         flip_x: bool = False,
         use_augmented_instructions: bool = True,
+        use_edit_mask_loss: bool = True,
+        mask_diff_thresh: float = 12.0,
+        mask_dilate_radius: int = 9,
+        mask_min_value: float = 0.0,
     ):
         self.root = Path(root)
         self.buckets = list(buckets)
         self.flip_x = flip_x
         self.use_augmented_instructions = use_augmented_instructions
+        self.use_edit_mask_loss = bool(use_edit_mask_loss)
+        self.mask_diff_thresh = float(mask_diff_thresh)
+        self.mask_dilate_radius = int(mask_dilate_radius)
+        self.mask_min_value = float(mask_min_value)
 
         meta_path = self.root / "metadata.jsonl"
         if not meta_path.is_file():
@@ -266,13 +274,31 @@ class NHREditPairDataset:
         top = (nh - target_h) // 2
         return img.crop((left, top, left + target_w, top + target_h))
 
+    def _build_edit_loss_mask(self, arr_s_255: np.ndarray, arr_d_255: np.ndarray) -> torch.Tensor:
+        """Build a (1, H, W) float32 loss mask in [mask_min_value, 1.0] focused on the edited region."""
+        px_diff = np.abs(arr_d_255 - arr_s_255).mean(axis=2)  # (H, W) in [0, 255]
+        binary = (px_diff > self.mask_diff_thresh).astype(np.uint8) * 255
+        mask_im = Image.fromarray(binary, mode="L")
+        if self.mask_dilate_radius > 0:
+            k = self.mask_dilate_radius * 2 + 1
+            mask_im = mask_im.filter(ImageFilter.MaxFilter(size=k))
+            mask_im = mask_im.filter(ImageFilter.GaussianBlur(radius=max(1.0, self.mask_dilate_radius * 0.5)))
+        m = np.asarray(mask_im, dtype=np.float32) / 255.0
+        # Fallback to full mask if diff is unexpectedly empty
+        if float(m.max()) < 0.05:
+            m = np.ones_like(m, dtype=np.float32)
+        else:
+            m = np.clip(m / max(float(m.max()), 1e-6), 0.0, 1.0)
+            m = self.mask_min_value + m * (1.0 - self.mask_min_value)
+        return torch.from_numpy(m).unsqueeze(0).contiguous()
+
     def load_sample(
         self,
         entry: Dict[str, object],
         rng: random.Random,
         forced_bucket: Optional[Tuple[int, int]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, int], str, str]:
-        """Return (target_neg1_1, control_01, (bh, bw), caption, dst_path)."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Tuple[int, int], str, str]:
+        """Return (target_neg1_1, control_01, optional_mask, (bh, bw), caption, dst_path)."""
         with Image.open(entry["src"]) as im_s:
             im_s = ImageOps.exif_transpose(im_s).convert("RGB")
         with Image.open(entry["dst"]) as im_d:
@@ -290,13 +316,17 @@ class NHREditPairDataset:
             im_s = im_s.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             im_d = im_d.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
 
-        arr_s = np.asarray(im_s, dtype=np.float32) / 255.0  # [0, 1]
-        arr_d = np.asarray(im_d, dtype=np.float32) / 127.5 - 1.0  # [-1, 1]
+        arr_s_255 = np.asarray(im_s, dtype=np.float32)
+        arr_d_255 = np.asarray(im_d, dtype=np.float32)
+        mask_t = self._build_edit_loss_mask(arr_s_255, arr_d_255) if self.use_edit_mask_loss else None
+
+        arr_s = arr_s_255 / 255.0  # [0, 1]
+        arr_d = arr_d_255 / 127.5 - 1.0  # [-1, 1]
 
         ctrl_t = torch.from_numpy(arr_s).permute(2, 0, 1).contiguous()
         tgt_t = torch.from_numpy(arr_d).permute(2, 0, 1).contiguous()
         caption = rng.choice(entry["instructions"])
-        return tgt_t, ctrl_t, (bh, bw), caption, str(entry["dst"])
+        return tgt_t, ctrl_t, mask_t, (bh, bw), caption, str(entry["dst"])
 
 
 class MangaFileItemDTO:
@@ -569,6 +599,10 @@ class MangaScreentoneDataLoader:
                 buckets=self.loader.buckets,
                 flip_x=bool(cfg.get("nhr_flip_x", False)),
                 use_augmented_instructions=bool(cfg.get("nhr_use_augmented_instructions", True)),
+                use_edit_mask_loss=bool(cfg.get("nhr_use_edit_mask_loss", True)),
+                mask_diff_thresh=float(cfg.get("nhr_mask_diff_thresh", 12.0)),
+                mask_dilate_radius=int(cfg.get("nhr_mask_dilate_radius", 9)),
+                mask_min_value=float(cfg.get("nhr_mask_min_value", 0.0)),
             )
 
         print_acc(
@@ -618,7 +652,7 @@ class MangaScreentoneDataLoader:
                 self._nhr_cursor = 0
             entry = self.nhr_dataset.entries[self._nhr_order[self._nhr_cursor]]
             self._nhr_cursor += 1
-            tgt_t, ctrl_t, (bh, bw), caption, dst_path = self.nhr_dataset.load_sample(
+            tgt_t, ctrl_t, mask_t, (bh, bw), caption, dst_path = self.nhr_dataset.load_sample(
                 entry, rng, forced_bucket=chosen_bucket
             )
             if chosen_bucket is None:
@@ -634,7 +668,7 @@ class MangaScreentoneDataLoader:
                     caption=caption,
                     width=bw,
                     height=bh,
-                    mask_tensor=None,
+                    mask_tensor=mask_t,
                     te_padding_side=self.te_padding_side,
                     metrics={"source": "nhr_edit", "category": entry.get("category", "")},
                 )

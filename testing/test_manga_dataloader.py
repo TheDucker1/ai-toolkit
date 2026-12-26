@@ -224,9 +224,13 @@ def test_gpu_pipeline_inpaint_and_full_lineart():
                 assert torch.allclose(tgt_01, bm.control_tensor, atol=1e-5)
                 assert bm.get_caption_list()[0] in DEFAULT_RECONSTRUCTION_PROMPTS
             elif src_kind == "nhr_edit":
-                # NHR-Edit must preserve RGB color (R != G)
+                # NHR-Edit must preserve RGB color (R != G) and carry diff-based edit loss mask
                 assert not torch.allclose(bm.control_tensor[:, 0], bm.control_tensor[:, 1], atol=1e-3)
                 assert "red" in bm.get_caption_list()[0].lower()
+                assert bm.mask_tensor is not None
+                assert bm.mask_tensor.shape == (1, 1, bm.tensor.shape[2], bm.tensor.shape[3])
+                # Background should be 0.0 and edited red square should be ~1.0
+                assert bm.mask_tensor.min().item() < 0.05 and bm.mask_tensor.max().item() > 0.95
             bm.cleanup()
         assert "nhr_edit" in sources, f"Missing nhr_edit in {sources}"
         assert "manga_screentone" in sources, f"Missing manga_screentone in {sources}"
