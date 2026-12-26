@@ -39,10 +39,10 @@ class Flux3TextEncoder(Qwen3VLTextEncoder):
     aitk_processor_repo = QWEN3_VL_4B_REPO
     aitk_processor_subfolder = ""
 
-    aitk_comfy_repo = "Comfy-Org/Qwen3-VL"
+    aitk_comfy_repo = "black-forest-labs/flux-3-image-klein-comfy"
     _COMFY_FILES = [
+        "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
         "text_encoders/qwen3vl_4b_bf16.safetensors",
-        "text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
     ]
     aitk_comfy_weight_names = {QWEN3_VL_4B_REPO: _COMFY_FILES}
 
