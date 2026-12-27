@@ -36,10 +36,11 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 class RawMangaPageDataset(Dataset):
     """CPU-side dataset scanning FOLDER/IMAGE and returning decoded uint8 RGB pages."""
 
-    def __init__(self, root: Union[str, Path], recursive: bool = True):
+    def __init__(self, root: Union[str, Path], recursive: bool = True, skip_edge_pages: int = 0):
         self.root = Path(root)
         if not self.root.is_dir():
             raise FileNotFoundError(f"Dataset root not found: {self.root}")
+        self.skip_edge_pages = max(0, int(skip_edge_pages))
         self.paths: List[Path] = []
         self.folder_to_paths: Dict[str, List[Path]] = {}
         if recursive:
@@ -49,6 +50,9 @@ class RawMangaPageDataset(Dataset):
                     if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
                 ]
                 if folder_imgs:
+                    # Drop volume edge pages (covers, ToC, author notes, colophons) when folder is large enough
+                    if self.skip_edge_pages > 0 and len(folder_imgs) > self.skip_edge_pages * 2 + 10:
+                        folder_imgs = folder_imgs[self.skip_edge_pages : -self.skip_edge_pages]
                     self.folder_to_paths[folder.name] = folder_imgs
                     self.paths.extend(folder_imgs)
         if not self.paths:
@@ -109,6 +113,7 @@ class OnTheFlyMangaLineartLoader:
         max_crop_retries: int = 4,
         sampling_mode: Literal["manga_round_robin", "flat"] = "manga_round_robin",
         max_pages_per_manga_hit: int = 8,
+        skip_edge_pages: int = 5,
         device: Union[str, torch.device] = "cuda",
         out_channels: Literal[1, 3] = 3,
         value_range: Literal["neg1_1", "0_1"] = "neg1_1",
@@ -122,9 +127,12 @@ class OnTheFlyMangaLineartLoader:
         auto_levels: bool = True,
         filter_config: Optional[PatchFilterConfig] = None,
         pre_filter: Literal["vit_small_plus", "histogram", "none"] = "vit_small_plus",
-        draft_filter_mode: Literal["dense", "head"] = "dense",
-        draft_min_mean_change: float = 0.10,
-        draft_accept_thresh: float = 0.92,
+        use_histogram_gate: bool = True,
+        draft_filter_mode: Literal["both", "dense", "head"] = "both",
+        draft_min_mean_change: float = 0.12,
+        draft_min_mean_diff: float = 0.04,
+        draft_min_mean_ink: float = 0.03,
+        draft_accept_thresh: float = 0.94,
         draft_head_weights: Optional[Union[str, Path]] = None,
         enable_post_filter: bool = False,
         mask_patch_size: int = 16,
@@ -142,7 +150,7 @@ class OnTheFlyMangaLineartLoader:
         denoiser_weights: Optional[Union[str, Path]] = None,
         line_weights: Optional[Union[str, Path]] = None,
     ):
-        self.dataset = RawMangaPageDataset(root)
+        self.dataset = RawMangaPageDataset(root, skip_edge_pages=skip_edge_pages)
         self.batch_size = batch_size
         self.buckets = (
             list(buckets)
@@ -160,6 +168,10 @@ class OnTheFlyMangaLineartLoader:
         self.force_grayscale = force_grayscale
         self.preserve_grayscale_target = preserve_grayscale_target
         self.pre_filter_kind = pre_filter
+        self.use_histogram_gate = bool(use_histogram_gate)
+        self.draft_filter_mode = draft_filter_mode
+        self.draft_min_mean_diff = float(draft_min_mean_diff)
+        self.draft_min_mean_ink = float(draft_min_mean_ink)
         self.enable_post_filter = enable_post_filter
         self.flip_x = flip_x
         self.flip_y = flip_y
@@ -297,22 +309,44 @@ class OnTheFlyMangaLineartLoader:
             pre_m: Dict[str, float] = {}
             change_map_s16: Optional[np.ndarray] = None
             if self.pre_filter_kind == "vit_small_plus" and self.draft_filter is not None:
+                # Stage 1 (0.5ms GPU): fast 4x4 histogram gate rejects blank margins / flat text pages
+                if self.use_histogram_gate:
+                    ok_hist, reason_hist, _ = self.classifier.check_pre_tensor(gray_255_gpu)
+                    if not ok_hist:
+                        self.stats[reason_hist] += 1
+                        continue
+
+                # Stage 2 (9.6ms GPU): DINOv3 semantic head + dense detail check
                 dense_pred, mean_change, accept_prob = self.draft_filter.predict(gray_255_gpu)
+                mean_diff = float(dense_pred[1].mean().item())
+                mean_ink = float(dense_pred[2].mean().item())
                 pre_m = {
                     "draft_mean_change": round(mean_change, 4),
-                    "draft_mean_diff": round(float(dense_pred[1].mean().item()), 4),
-                    "draft_mean_ink": round(float(dense_pred[2].mean().item()), 4),
+                    "draft_mean_diff": round(mean_diff, 4),
+                    "draft_mean_ink": round(mean_ink, 4),
                     "draft_accept_prob": round(accept_prob, 4),
                 }
-                if self.draft_filter.mode == "dense":
-                    ok_pre = mean_change >= self.draft_filter.min_mean_change
-                    reason_pre = "pre:ok" if ok_pre else "pre:low_change"
+                if self.draft_filter_mode == "both":
+                    if accept_prob < self.draft_filter.accept_thresh:
+                        self.stats["pre:draft_head_reject"] += 1
+                        continue
+                    if mean_change < self.draft_filter.min_mean_change:
+                        self.stats["pre:low_change"] += 1
+                        continue
+                    if mean_diff < self.draft_min_mean_diff:
+                        self.stats["pre:low_diff"] += 1
+                        continue
+                    if mean_ink < self.draft_min_mean_ink:
+                        self.stats["pre:low_ink"] += 1
+                        continue
+                elif self.draft_filter_mode == "dense":
+                    if mean_change < self.draft_filter.min_mean_change:
+                        self.stats["pre:low_change"] += 1
+                        continue
                 else:
-                    ok_pre = accept_prob >= self.draft_filter.accept_thresh
-                    reason_pre = "pre:ok" if ok_pre else "pre:draft_head_reject"
-                if not ok_pre:
-                    self.stats[reason_pre] += 1
-                    continue
+                    if accept_prob < self.draft_filter.accept_thresh:
+                        self.stats["pre:draft_head_reject"] += 1
+                        continue
                 change_map_s16 = dense_pred[0].cpu().numpy()
             elif self.pre_filter_kind == "histogram":
                 ok_pre, reason_pre, pre_m = self.classifier.check_pre_tensor(gray_255_gpu)

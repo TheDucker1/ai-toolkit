@@ -45,10 +45,14 @@ config:
             auto_levels: true
             use_amp: true
             # --- Draft Pre-Filter (and optional Post-Filter) ---
+            skip_edge_pages: 5                  # skip first/last 5 pages per manga (covers, ToC, author notes, colophons)
             pre_filter: "vit_small_plus"        # "vit_small_plus" | "histogram" | "none"
-            draft_filter_mode: "dense"          # "dense" | "head"
-            draft_min_mean_change: 0.10
-            draft_accept_thresh: 0.92
+            use_histogram_gate: true            # 0.5ms GPU margin/blank gate before DINOv3
+            draft_filter_mode: "both"           # "both" (semantic head + dense detail) | "dense" | "head"
+            draft_accept_thresh: 0.94
+            draft_min_mean_change: 0.12
+            draft_min_mean_diff: 0.04
+            draft_min_mean_ink: 0.03
             enable_post_filter: false
             # --- Pair Generation ---
             force_grayscale: true               # default grayscale pair
