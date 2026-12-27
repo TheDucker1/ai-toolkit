@@ -114,6 +114,7 @@ class OnTheFlyMangaLineartLoader:
         sampling_mode: Literal["manga_round_robin", "flat"] = "manga_round_robin",
         max_pages_per_manga_hit: int = 8,
         skip_edge_pages: int = 5,
+        allow_upscale: bool = False,
         device: Union[str, torch.device] = "cuda",
         out_channels: Literal[1, 3] = 3,
         value_range: Literal["neg1_1", "0_1"] = "neg1_1",
@@ -162,6 +163,7 @@ class OnTheFlyMangaLineartLoader:
         self.max_crop_retries = max_crop_retries
         self.sampling_mode = sampling_mode
         self.max_pages_per_manga_hit = max(1, int(max_pages_per_manga_hit))
+        self.allow_upscale = bool(allow_upscale)
         self.device = torch.device(device)
         self.out_channels = out_channels
         self.value_range = value_range
@@ -288,8 +290,11 @@ class OnTheFlyMangaLineartLoader:
     ) -> Optional[Tuple[np.ndarray, np.ndarray, Dict[str, float]]]:
         bh, bw = bucket
         H, W, _ = rgb_u8.shape
-        # If page is smaller than the chosen bucket, upscale cleanly to fit
+        # Never scale/resample screentone by default: skip pages smaller than the bucket
         if H < bh or W < bw:
+            if not self.allow_upscale:
+                self.stats["page_too_small"] += 1
+                return None
             scale = max(bh / max(H, 1), bw / max(W, 1))
             nh, nw = max(bh, int(round(H * scale))), max(bw, int(round(W * scale)))
             rgb_u8 = np.array(

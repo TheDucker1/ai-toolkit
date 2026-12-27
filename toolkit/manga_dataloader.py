@@ -556,6 +556,7 @@ class MangaScreentoneDataLoader:
             sampling_mode=str(cfg.get("sampling_mode", "manga_round_robin")),
             max_pages_per_manga_hit=int(cfg.get("max_pages_per_manga_hit", 8)),
             skip_edge_pages=int(cfg.get("skip_edge_pages", 5)),
+            allow_upscale=bool(cfg.get("allow_upscale", False)),
             device=loader_device,
             out_channels=out_channels,
             value_range="0_1",  # we rescale target -> [-1, 1] and keep control -> [0, 1]
