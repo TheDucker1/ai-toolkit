@@ -261,68 +261,109 @@ class ExternalCSPScreentoneSynthesizer:
         target_01: torch.Tensor,
         lineart_01: torch.Tensor,
         rng: random.Random,
-    ) -> Tuple[torch.Tensor, Dict[str, object]]:
-        """Re-tone a real manga crop using CSP screentone while preserving crisp lineart & whites.
+    ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, object]]:
+        """Synthesize a CSP screentone pair (50% pure tone field, 50% re-toned manga page).
 
         Args:
             target_01: (C, H, W) float32 tensor in [0, 1]
             lineart_01: (C, H, W) float32 tensor in [0, 1]
         Returns:
-            (new_target_01, info_dict)
+            (new_target_01, mask_fill_01, info_dict)
+            where ``mask_fill_01`` is pure white (1.0) for ``pure_tone`` or ``lineart_01`` for ``page_retone``.
         """
         c, h, w = target_01.shape
+        settings = self._sample_settings(rng)
+
+        def _render_tone(shading_u8: np.ndarray):
+            nonlocal settings
+            try:
+                planes = self._renderer.render(settings, (h, w), color=shading_u8)
+                return self._composite(planes)[:, :, 0]
+            except Exception:
+                settings = self._ToneSettings(pattern=1, density_mode="image", frequency=60.0, dpi=600.0, angle=45)
+                planes = self._renderer.render(settings, (h, w), color=shading_u8)
+                return self._composite(planes)[:, :, 0]
+
+        # 50%: pure screentone over the whole bucket (uniform dense/mid/light or smooth gradient)
+        if rng.random() < 0.50:
+            sub = rng.random()
+            if sub < 0.40:
+                # Uniform density (heavy bias toward mid/dense tones 20%..85%)
+                shade_mode = "pure_uniform"
+                val = int(round((1.0 - rng.uniform(0.18, 0.85)) * 255.0))
+                shading_u8 = np.full((h, w), val, dtype=np.uint8)
+            elif sub < 0.80:
+                # Smooth directional gradient (e.g. dark 85% -> light 10%)
+                shade_mode = "pure_linear_grad"
+                theta = rng.uniform(0.0, 2.0 * np.pi)
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                proj = (xx / max(w - 1, 1) - 0.5) * np.cos(theta) + (yy / max(h - 1, 1) - 0.5) * np.sin(theta)
+                proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
+                lo = rng.uniform(15.0, 90.0)
+                hi = rng.uniform(175.0, 250.0)
+                shading_u8 = np.clip(lo + proj * (hi - lo), 0.0, 255.0).round().astype(np.uint8)
+            else:
+                # Smooth radial gradient
+                shade_mode = "pure_radial_grad"
+                cx, cy = rng.uniform(0.2, 0.8) * w, rng.uniform(0.2, 0.8) * h
+                yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+                dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+                dist = dist / max(float(dist.max()), 1e-6)
+                if rng.random() < 0.5:
+                    dist = 1.0 - dist
+                lo = rng.uniform(15.0, 95.0)
+                hi = rng.uniform(180.0, 250.0)
+                shading_u8 = np.clip(lo + dist * (hi - lo), 0.0, 255.0).round().astype(np.uint8)
+
+            out_u8 = _render_tone(shading_u8)
+            t = torch.from_numpy(out_u8.astype(np.float32) / 255.0).unsqueeze(0)
+            if c == 3:
+                t = t.repeat(3, 1, 1)
+            mask_fill = torch.ones_like(t)
+            info = {
+                "csp_pattern": settings.pattern,
+                "csp_freq": settings.frequency,
+                "csp_angle": settings.angle,
+                "csp_shade_mode": shade_mode,
+            }
+            return t.contiguous(), mask_fill, info
+
+        # 50%: re-tone a real manga crop while preserving crisp ink lineart & white speech bubbles
         tgt_u8 = (target_01[0].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
         line_u8 = (lineart_01[0].detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
 
-        # Build a continuous grayscale shading field from the real manga crop
         blur_r = rng.uniform(3.0, 6.5)
         smooth = np.asarray(
             Image.fromarray(tgt_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=blur_r)),
             dtype=np.float32,
         )
 
-        # Preserve pure white regions (speech bubbles / bright highlights) and solid black ink
         white_mask = (tgt_u8 > 244) & (line_u8 > 235)
         black_mask = tgt_u8 < 26
 
-        # Boost density / add smooth dark-to-light gradients so model sees rich dense tones
         mode_roll = rng.random()
         if mode_roll < 0.40:
-            # Dense / darker halftone boost
-            shade_mode = "dense_boost"
+            shade_mode = "page_dense_boost"
             gamma = rng.uniform(1.35, 2.3)
             shading = np.power(np.clip(smooth / 255.0, 0.0, 1.0), gamma) * 255.0
         elif mode_roll < 0.75:
-            # Smooth directional dark-to-light gradient modulation across toned areas
-            shade_mode = "gradient_boost"
+            shade_mode = "page_gradient_boost"
             theta = rng.uniform(0.0, 2.0 * np.pi)
             yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
             proj = (xx / max(w - 1, 1) - 0.5) * np.cos(theta) + (yy / max(h - 1, 1) - 0.5) * np.sin(theta)
             proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
-            # Modulate toned pixels (where smooth < 235) with a rich dark-to-light ramp
             ramp = rng.uniform(25.0, 75.0) + proj * rng.uniform(135.0, 210.0)
             tone_weight = np.clip((242.0 - smooth) / 40.0, 0.0, 1.0)
             shading = smooth * (1.0 - 0.65 * tone_weight) + ramp * (0.65 * tone_weight)
         else:
-            # Faithful re-toning of original crop shading
-            shade_mode = "faithful"
+            shade_mode = "page_faithful"
             shading = smooth
 
         shading[white_mask] = 255.0
         shading_u8 = np.clip(shading, 0.0, 255.0).round().astype(np.uint8)
 
-        settings = self._sample_settings(rng)
-        try:
-            planes = self._renderer.render(settings, (h, w), color=shading_u8)
-            rendered = self._composite(planes)  # BGR uint8 (H, W, 3)
-            tone_u8 = rendered[:, :, 0]
-        except Exception:
-            # Safe fallback to classic 60 lpi 45 deg round dot
-            settings = self._ToneSettings(pattern=1, density_mode="image", frequency=60.0, dpi=600.0, angle=45)
-            planes = self._renderer.render(settings, (h, w), color=shading_u8)
-            tone_u8 = self._composite(planes)[:, :, 0]
+        tone_u8 = _render_tone(shading_u8)
 
-        # Composite crisp original ink lineart + solid blacks on top, keep white bubbles clean
         out_u8 = np.minimum(tone_u8, line_u8)
         out_u8[white_mask] = 255
         out_u8[black_mask] = np.minimum(out_u8[black_mask], tgt_u8[black_mask])
@@ -336,7 +377,7 @@ class ExternalCSPScreentoneSynthesizer:
             "csp_angle": settings.angle,
             "csp_shade_mode": shade_mode,
         }
-        return t.contiguous(), info
+        return t.contiguous(), lineart_01, info
 
 
 class NHREditPairDataset:
@@ -898,11 +939,11 @@ class MangaScreentoneDataLoader:
                     mask_t = torch.ones((1, bh, bw), dtype=torch.float32) if self.use_mask_as_loss_mask else None
                 else:
                     if effective_csp_prob > 0.0 and prompt_rng.random() < effective_csp_prob:
-                        csp_tgt_01, csp_info = self.csp_synth.synthesize(
+                        csp_tgt_01, csp_mask_fill_01, csp_info = self.csp_synth.synthesize(
                             targets_01[idx], linearts_01[idx], prompt_rng
                         )
                         m_px = masks_01[idx]  # (1, H, W)
-                        ctrl_t = m_px * linearts_01[idx] + (1.0 - m_px) * csp_tgt_01
+                        ctrl_t = m_px * csp_mask_fill_01 + (1.0 - m_px) * csp_tgt_01
                         tgt_t = csp_tgt_01 * 2.0 - 1.0
                         item_metrics.update(csp_info)
                         item_metrics["source"] = "csp_screentone"

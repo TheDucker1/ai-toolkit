@@ -283,46 +283,77 @@ class DatasetStreamViewer:
         eff_csp = min(1.0, self.args.csp_screentone_prob / manga_mass) if self.csp_synth else 0.0
         if eff_csp > 0.0 and self.rng.random() < eff_csp:
             from PIL import ImageFilter
-            line_u8 = _tensor01_to_rgb_u8(batch["lineart"][0])[:, :, 0]
-            tgt_u8 = tgt[:, :, 0]
-            smooth = np.asarray(
-                Image.fromarray(tgt_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=self.rng.uniform(3.0, 6.5))),
-                dtype=np.float32,
-            )
-            white_mask = (tgt_u8 > 244) & (line_u8 > 235)
-            black_mask = tgt_u8 < 26
-            mr = self.rng.random()
-            if mr < 0.40:
-                shade_mode = "dense_boost"
-                shading = np.power(np.clip(smooth / 255.0, 0.0, 1.0), self.rng.uniform(1.35, 2.3)) * 255.0
-            elif mr < 0.75:
-                shade_mode = "gradient_boost"
-                theta = self.rng.uniform(0.0, 2.0 * np.pi)
-                yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
-                proj = (xx / max(bw - 1, 1) - 0.5) * np.cos(theta) + (yy / max(bh - 1, 1) - 0.5) * np.sin(theta)
-                proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
-                ramp = self.rng.uniform(25.0, 75.0) + proj * self.rng.uniform(135.0, 210.0)
-                tw = np.clip((242.0 - smooth) / 40.0, 0.0, 1.0)
-                shading = smooth * (1.0 - 0.65 * tw) + ramp * (0.65 * tw)
-            else:
-                shade_mode = "faithful"
-                shading = smooth
-            shading[white_mask] = 255.0
-            shading_u8 = np.clip(shading, 0.0, 255.0).round().astype(np.uint8)
-
             roll = self.rng.random()
             pat = 1 if roll < 0.55 else (7 if roll < 0.70 else self.rng.choice(self._csp_other_patterns))
             if pat == 7:
                 s_cfg = self._csp_st.ToneSettings(pattern=7, density_mode="image", frequency=60.0, dpi=600.0, angle=45, noise_size=self.rng.randint(35, 160))
             else:
                 s_cfg = self._csp_st.ToneSettings(pattern=pat, density_mode="image", frequency=float(self.rng.choice([35, 45, 50, 60, 70, 80, 85])), dpi=600.0, angle=int(self.rng.choice([0, 15, 30, 45, 45, 60, 75])))
-            tone_u8 = self._csp_st.composite(self._csp_renderer.render(s_cfg, (bh, bw), color=shading_u8))[:, :, 0]
-            out_u8 = np.minimum(tone_u8, line_u8)
-            out_u8[white_mask] = 255
-            out_u8[black_mask] = np.minimum(out_u8[black_mask], tgt_u8[black_mask])
-            tgt = np.repeat(out_u8[:, :, None], 3, axis=2)
-            line_rgb = np.repeat(line_u8[:, :, None], 3, axis=2)
-            inp = (mask[:, :, None] * line_rgb + (1.0 - mask[:, :, None]) * tgt).round().clip(0, 255).astype(np.uint8)
+
+            if self.rng.random() < 0.50:
+                # 50% pure tone field over the whole bucket (blank white inside mask)
+                sub = self.rng.random()
+                if sub < 0.40:
+                    shade_mode = "pure_uniform"
+                    val = int(round((1.0 - self.rng.uniform(0.18, 0.85)) * 255.0))
+                    shading_u8 = np.full((bh, bw), val, dtype=np.uint8)
+                elif sub < 0.80:
+                    shade_mode = "pure_linear_grad"
+                    theta = self.rng.uniform(0.0, 2.0 * np.pi)
+                    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+                    proj = (xx / max(bw - 1, 1) - 0.5) * np.cos(theta) + (yy / max(bh - 1, 1) - 0.5) * np.sin(theta)
+                    proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
+                    lo, hi = self.rng.uniform(15.0, 90.0), self.rng.uniform(175.0, 250.0)
+                    shading_u8 = np.clip(lo + proj * (hi - lo), 0.0, 255.0).round().astype(np.uint8)
+                else:
+                    shade_mode = "pure_radial_grad"
+                    cx, cy = self.rng.uniform(0.2, 0.8) * bw, self.rng.uniform(0.2, 0.8) * bh
+                    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+                    dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+                    dist = dist / max(float(dist.max()), 1e-6)
+                    if self.rng.random() < 0.5:
+                        dist = 1.0 - dist
+                    lo, hi = self.rng.uniform(15.0, 95.0), self.rng.uniform(180.0, 250.0)
+                    shading_u8 = np.clip(lo + dist * (hi - lo), 0.0, 255.0).round().astype(np.uint8)
+                out_u8 = self._csp_st.composite(self._csp_renderer.render(s_cfg, (bh, bw), color=shading_u8))[:, :, 0]
+                tgt = np.repeat(out_u8[:, :, None], 3, axis=2)
+                fill_rgb = np.full_like(tgt, 255)
+            else:
+                # 50% re-toned real manga page
+                line_u8 = _tensor01_to_rgb_u8(batch["lineart"][0])[:, :, 0]
+                tgt_u8 = tgt[:, :, 0]
+                smooth = np.asarray(
+                    Image.fromarray(tgt_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=self.rng.uniform(3.0, 6.5))),
+                    dtype=np.float32,
+                )
+                white_mask = (tgt_u8 > 244) & (line_u8 > 235)
+                black_mask = tgt_u8 < 26
+                mr = self.rng.random()
+                if mr < 0.40:
+                    shade_mode = "page_dense_boost"
+                    shading = np.power(np.clip(smooth / 255.0, 0.0, 1.0), self.rng.uniform(1.35, 2.3)) * 255.0
+                elif mr < 0.75:
+                    shade_mode = "page_gradient_boost"
+                    theta = self.rng.uniform(0.0, 2.0 * np.pi)
+                    yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+                    proj = (xx / max(bw - 1, 1) - 0.5) * np.cos(theta) + (yy / max(bh - 1, 1) - 0.5) * np.sin(theta)
+                    proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
+                    ramp = self.rng.uniform(25.0, 75.0) + proj * self.rng.uniform(135.0, 210.0)
+                    tw = np.clip((242.0 - smooth) / 40.0, 0.0, 1.0)
+                    shading = smooth * (1.0 - 0.65 * tw) + ramp * (0.65 * tw)
+                else:
+                    shade_mode = "page_faithful"
+                    shading = smooth
+                shading[white_mask] = 255.0
+                shading_u8 = np.clip(shading, 0.0, 255.0).round().astype(np.uint8)
+                tone_u8 = self._csp_st.composite(self._csp_renderer.render(s_cfg, (bh, bw), color=shading_u8))[:, :, 0]
+                out_u8 = np.minimum(tone_u8, line_u8)
+                out_u8[white_mask] = 255
+                out_u8[black_mask] = np.minimum(out_u8[black_mask], tgt_u8[black_mask])
+                tgt = np.repeat(out_u8[:, :, None], 3, axis=2)
+                fill_rgb = np.repeat(line_u8[:, :, None], 3, axis=2)
+
+            inp = (mask[:, :, None] * fill_rgb + (1.0 - mask[:, :, None]) * tgt).round().clip(0, 255).astype(np.uint8)
             prompt = self.rng.choice(self.screentone_prompts)
             info = {
                 "source": "csp_screentone",
