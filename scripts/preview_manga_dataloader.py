@@ -175,6 +175,20 @@ class DatasetStreamViewer:
             if args.nhr_edit_path
             else None
         )
+        self.csp_synth = None
+        if args.csp_filter_path and args.csp_screentone_prob > 0.0:
+            csp_root = Path(args.csp_filter_path)
+            if (csp_root / "screentone.py").is_file():
+                # Dynamically import ExternalCSPScreentoneSynthesizer via light helper without heavy toolkit deps
+                sys.path.insert(0, str(csp_root))
+                import screentone as _st  # type: ignore
+                import screentone_geometry as _stg  # type: ignore
+                self._csp_st = _st
+                self._csp_renderer = _st.ToneRenderer(cache_path=csp_root / "screentone_cells.npz")
+                self._csp_other_patterns = [p for p in sorted(_stg.PYTHON_RANK_PATTERNS) if p != 1]
+                self.csp_synth = True
+            else:
+                print(f"[WARN] CSP screentone.py not found under {csp_root}; disabling CSP mix.")
         self.iterator = iter(self.loader)
 
         # Build Tkinter GUI
@@ -265,6 +279,59 @@ class DatasetStreamViewer:
             }
             return inp, tgt, mask, prompt, info
 
+        manga_mass = max(1e-6, non_nhr - self.args.reconstruct_prob)
+        eff_csp = min(1.0, self.args.csp_screentone_prob / manga_mass) if self.csp_synth else 0.0
+        if eff_csp > 0.0 and self.rng.random() < eff_csp:
+            from PIL import ImageFilter
+            line_u8 = _tensor01_to_rgb_u8(batch["lineart"][0])[:, :, 0]
+            tgt_u8 = tgt[:, :, 0]
+            smooth = np.asarray(
+                Image.fromarray(tgt_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=self.rng.uniform(3.0, 6.5))),
+                dtype=np.float32,
+            )
+            white_mask = (tgt_u8 > 244) & (line_u8 > 235)
+            black_mask = tgt_u8 < 26
+            mr = self.rng.random()
+            if mr < 0.40:
+                shade_mode = "dense_boost"
+                shading = np.power(np.clip(smooth / 255.0, 0.0, 1.0), self.rng.uniform(1.35, 2.3)) * 255.0
+            elif mr < 0.75:
+                shade_mode = "gradient_boost"
+                theta = self.rng.uniform(0.0, 2.0 * np.pi)
+                yy, xx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+                proj = (xx / max(bw - 1, 1) - 0.5) * np.cos(theta) + (yy / max(bh - 1, 1) - 0.5) * np.sin(theta)
+                proj = (proj - proj.min()) / max(float(proj.max() - proj.min()), 1e-6)
+                ramp = self.rng.uniform(25.0, 75.0) + proj * self.rng.uniform(135.0, 210.0)
+                tw = np.clip((242.0 - smooth) / 40.0, 0.0, 1.0)
+                shading = smooth * (1.0 - 0.65 * tw) + ramp * (0.65 * tw)
+            else:
+                shade_mode = "faithful"
+                shading = smooth
+            shading[white_mask] = 255.0
+            shading_u8 = np.clip(shading, 0.0, 255.0).round().astype(np.uint8)
+
+            roll = self.rng.random()
+            pat = 1 if roll < 0.55 else (7 if roll < 0.70 else self.rng.choice(self._csp_other_patterns))
+            if pat == 7:
+                s_cfg = self._csp_st.ToneSettings(pattern=7, density_mode="image", frequency=60.0, dpi=600.0, angle=45, noise_size=self.rng.randint(35, 160))
+            else:
+                s_cfg = self._csp_st.ToneSettings(pattern=pat, density_mode="image", frequency=float(self.rng.choice([35, 45, 50, 60, 70, 80, 85])), dpi=600.0, angle=int(self.rng.choice([0, 15, 30, 45, 45, 60, 75])))
+            tone_u8 = self._csp_st.composite(self._csp_renderer.render(s_cfg, (bh, bw), color=shading_u8))[:, :, 0]
+            out_u8 = np.minimum(tone_u8, line_u8)
+            out_u8[white_mask] = 255
+            out_u8[black_mask] = np.minimum(out_u8[black_mask], tgt_u8[black_mask])
+            tgt = np.repeat(out_u8[:, :, None], 3, axis=2)
+            line_rgb = np.repeat(line_u8[:, :, None], 3, axis=2)
+            inp = (mask[:, :, None] * line_rgb + (1.0 - mask[:, :, None]) * tgt).round().clip(0, 255).astype(np.uint8)
+            prompt = self.rng.choice(self.screentone_prompts)
+            info = {
+                "source": "csp_screentone",
+                "folder": folder,
+                "size": f"{bw}x{bh}",
+                "detail": f"pat={s_cfg.pattern} {int(s_cfg.frequency)}lpi {s_cfg.angle}deg {shade_mode} | mask={m.get('mask_style','?')} ({m.get('mask_ratio',0)*100:.1f}%)",
+            }
+            return inp, tgt, mask, prompt, info
+
         prompt = self.rng.choice(self.screentone_prompts)
         detail_parts = [f"mask={m.get('mask_style', '?')} ({m.get('mask_ratio', 0)*100:.1f}%)"]
         if "draft_mean_change" in m:
@@ -342,6 +409,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--root", type=str, default=r"C:\Users\d\playground\sd-scripts\mangads_flat")
     p.add_argument("--nhr-edit-path", type=str, default=None, help="Optional local NHR-Edit subset dir")
     p.add_argument("--nhr-edit-prob", type=float, default=0.0)
+    p.add_argument("--csp-filter-path", type=str, default=None, help="Optional external CSPMangaFilter dir")
+    p.add_argument("--csp-screentone-prob", type=float, default=0.10)
     p.add_argument("--reconstruct-prob", type=float, default=0.07)
     p.add_argument("--base-res", type=int, default=512)
     p.add_argument("--bucket-step", type=int, default=32)

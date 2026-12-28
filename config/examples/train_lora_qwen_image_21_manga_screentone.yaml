@@ -75,13 +75,15 @@ config:
             nhr_mask_diff_thresh: 12.0
             nhr_mask_dilate_radius: 9
             nhr_mask_min_value: 0.0
+            csp_screentone_prob: 0.10           # ~10% CSP-rendered dense/gradient/patterned screentone (needs csp_filter_path)
+            csp_filter_path: null               # external private CSPMangaFilter dir (never committed to git)
             # --- Prompts ---
             # Omit `prompts` to use the built-in 80 vague screentone/manga completion prompts,
             # or provide a list of strings / path to a .txt file (one prompt per line).
             # prompts:
             #   - "Fill in the screentone"
             #   - "Complete the screentone"
-            seed: 42
+            seed: null                          # null = fresh random seed on every run/resume (never repeats old samples)
       train:
         batch_size: 1
         steps: 4300

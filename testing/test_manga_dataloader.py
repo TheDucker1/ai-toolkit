@@ -237,6 +237,38 @@ def test_gpu_pipeline_inpaint_and_full_lineart():
         assert ("reconstruct_manga" in sources or "reconstruct_lineart" in sources), f"Missing reconstruct in {sources}"
         print(f"[PASS] Mixed pipeline sources verified: {sorted(sources)}")
 
+    # 4. Optional external CSPMangaFilter test (local only, never committed)
+    csp_dir = Path(r"C:\Users\d\playground\CSPMangaFilter")
+    if (csp_dir / "screentone.py").is_file():
+        raw_csp = {
+            "type": "manga_screentone",
+            "folder_path": str(root),
+            "resolution": [512],
+            "num_workers": 0,
+            "manga_loader": {
+                "sampling_mode": "manga_round_robin",
+                "pre_filter": "histogram",
+                "force_grayscale": True,
+                "out_channels": 3,
+                "csp_screentone_prob": 1.0,
+                "csp_filter_path": str(csp_dir),
+                "crops_per_page": 1,
+                "device": device,
+                "seed": None,  # also verify seed=None auto-randomizes
+            },
+        }
+        csp_loader = get_dataloader_from_datasets([raw_csp], batch_size=1, sd=None)
+        bc = next(iter(csp_loader))
+        assert bc.file_items[0].metrics.get("source") == "csp_screentone"
+        assert torch.allclose(bc.tensor[:, 0], bc.tensor[:, 1], atol=1e-5)
+        assert torch.allclose(bc.control_tensor[:, 0], bc.control_tensor[:, 1], atol=1e-5)
+        print(
+            f"[PASS] External CSP screentone synthesis verified: "
+            f"pattern={bc.file_items[0].metrics.get('csp_pattern')}, "
+            f"mode={bc.file_items[0].metrics.get('csp_shade_mode')}, seed={csp_loader.prompt_seed}"
+        )
+        bc.cleanup()
+
 
 if __name__ == "__main__":
     test_prompts()

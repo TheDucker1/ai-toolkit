@@ -147,7 +147,7 @@ class OnTheFlyMangaLineartLoader:
         num_workers: int = 2,
         shuffle: bool = True,
         drop_last: bool = False,
-        seed: int = 42,
+        seed: Optional[int] = None,
         denoiser_weights: Optional[Union[str, Path]] = None,
         line_weights: Optional[Union[str, Path]] = None,
     ):
@@ -180,7 +180,11 @@ class OnTheFlyMangaLineartLoader:
         self.num_workers = num_workers
         self.shuffle = shuffle
         self.drop_last = drop_last
-        self.seed = seed
+        self.seed = (
+            random.SystemRandom().randint(0, 2**31 - 1)
+            if seed is None
+            else int(seed)
+        )
         self._epoch = 0
 
         self.denoiser: CSPJpegDenoiser = load_jpeg_denoiser(
