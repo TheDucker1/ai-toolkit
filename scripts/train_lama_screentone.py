@@ -40,6 +40,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
 from torch.utils.data import DataLoader, Dataset
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except Exception:
+    SummaryWriter = None
+
+# Prevent OpenCV thread-pool deadlocks when Linux DataLoader forks worker processes
+cv2.setNumThreads(0)
+cv2.ocl.setUseOpenCL(False)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -2044,10 +2052,12 @@ def run_validation(
     out_dir: Path,
     device: str = "cuda",
     amp_dtype: torch.dtype | None = torch.bfloat16,
+    writer=None,
 ):
     ema_net.eval()
     rows = []
     logs = []
+    psnrs, lps = [], []
     use_amp = (device == "cuda") and (amp_dtype is not None)
     for name, img_in, m_neg, m_pos, gt in val_cases:
         h, w = img_in.shape
@@ -2067,6 +2077,12 @@ def run_validation(
             lp_err = float(np.sqrt(np.mean((lp_c[m_b] - lp_g[m_b]) ** 2)))
             psnr_str = f" PSNR={psnr:.1f}dB LP={lp_err:.1f}"
             logs.append(f"{name}={psnr:.1f}dB(LP={lp_err:.1f})")
+            psnrs.append(psnr)
+            lps.append(lp_err)
+            if writer is not None:
+                slug = "".join(c if c.isalnum() else "_" for c in name).strip("_")
+                writer.add_scalar(f"val_psnr/{slug}", psnr, step)
+                writer.add_scalar(f"val_lp/{slug}", lp_err, step)
 
         sz = 256
         in_im = Image.fromarray(np.clip(img_in, 0, 255).round().astype(np.uint8)).convert("RGB").resize((sz, sz), Image.Resampling.LANCZOS)
@@ -2095,6 +2111,12 @@ def run_validation(
         r, col = divmod(i, cols)
         grid.paste(c, (col * (cw + 10), r * (ch + 6)))
     grid.save(out_dir / f"val_step_{step:06d}.png")
+    if writer is not None:
+        if psnrs:
+            writer.add_scalar("val/mean_psnr", float(np.mean(psnrs)), step)
+            writer.add_scalar("val/mean_lp", float(np.mean(lps)), step)
+        writer.add_image("val/grid", np.array(grid), step, dataformats="HWC")
+        writer.flush()
     print(f"[VAL step {step:6d}] " + (" | ".join(logs) if logs else "saved"), flush=True)
 
 
@@ -2163,6 +2185,7 @@ def parse_args():
     ap.add_argument("--gan-weight", type=float, default=0.0, help="Optional Dual-Scale (1x + 1/4x) PatchGAN hinge loss weight (e.g. 0.02)")
     ap.add_argument("--gan-start", type=int, default=500, help="Step to start enabling PatchGAN loss on generator")
     ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--log-every", type=int, default=25, help="Print & TensorBoard log interval in steps")
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
@@ -2202,7 +2225,9 @@ def main():
     elif args.amp == "fp16":
         amp_dtype = torch.float16
     else:
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        # Only pick bf16 automatically when hardware BF16 Tensor Cores exist (Ampere sm_80+); T4 (sm_75) uses native fp16!
+        native_bf16 = torch.cuda.get_device_capability(0)[0] >= 8
+        amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
     use_amp = (device == "cuda") and (amp_dtype is not None)
     use_scaler = (device == "cuda") and (amp_dtype == torch.float16)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
@@ -2210,6 +2235,9 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(log_dir=str(out_dir / "tb")) if SummaryWriter is not None else None
+    if writer is not None:
+        print(f"TensorBoard logging -> {out_dir / 'tb'}", flush=True)
 
     if args.arch == "axial_vit":
         net = AxialFreqViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4)).to(device)
@@ -2277,10 +2305,12 @@ def main():
 
     val_cases = build_val_cases(ds, mountain_img=args.val_mountain, dense_img=args.val_dense)
     if start_step == 0:
-        run_validation(ema_net, val_cases, step=0, out_dir=out_dir, device=device, amp_dtype=amp_dtype)
+        run_validation(ema_net, val_cases, step=0, out_dir=out_dir, device=device, amp_dtype=amp_dtype, writer=writer)
 
     running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "gan": 0.0, "d_loss": 0.0}
+    n_acc = 0
     t0 = time.time()
+    print(f"Starting training loop at step {start_step + 1}..{args.steps} (log_every={args.log_every})...", flush=True)
     for step in range(start_step + 1, args.steps + 1):
         opt.zero_grad(set_to_none=True)
         if opt_d is not None:
@@ -2360,22 +2390,38 @@ def main():
             d = min(0.995, (1.0 + step) / (10.0 + step))
             for pe, p in zip(ema_net.parameters(), net.parameters()):
                 pe.mul_(d).add_(p, alpha=1.0 - d)
+        n_acc += 1
 
-        if step % 100 == 0:
-            it_s = 100.0 / max(time.time() - t0, 1e-5)
-            int_s = f" int={running['int']/100:.4f}" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
-            gan_s = f" gan={running['gan']/100:.3f} d={running['d_loss']/100:.3f}" if disc is not None else ""
+        if step == start_step + 1 or step % args.log_every == 0:
+            it_s = float(n_acc) / max(time.time() - t0, 1e-5)
+            avg = {k: v / max(n_acc, 1) for k, v in running.items()}
+            lr_now = sched.get_last_lr()[0]
+            int_s = f" int={avg['int']:.4f}" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
+            gan_s = f" gan={avg['gan']:.3f} d={avg['d_loss']:.3f}" if disc is not None else ""
             print(
-                f"step {step:6d}/{args.steps} | lr={sched.get_last_lr()[0]:.2e} | {it_s:.2f} step/s | "
-                f"loss={running['loss']/100:.4f} (l1={running['l1']/100:.4f} fft={running['fft']/100:.4f}{int_s}{gan_s})",
+                f"step {step:6d}/{args.steps} | lr={lr_now:.2e} | {it_s:.2f} step/s | "
+                f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f}{int_s}{gan_s})",
                 flush=True,
             )
+            if writer is not None:
+                writer.add_scalar("train/loss", avg["loss"], step)
+                writer.add_scalar("train/l1", avg["l1"], step)
+                writer.add_scalar("train/fft", avg["fft"], step)
+                writer.add_scalar("train/lr", lr_now, step)
+                writer.add_scalar("train/step_per_sec", it_s, step)
+                if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)):
+                    writer.add_scalar("train/int", avg["int"], step)
+                if disc is not None:
+                    writer.add_scalar("train/gan", avg["gan"], step)
+                    writer.add_scalar("train/d_loss", avg["d_loss"], step)
+                writer.flush()
             running = {k: 0.0 for k in running}
+            n_acc = 0
             t0 = time.time()
 
         if step % args.val_every == 0 or step == args.steps:
             save_train_preview(x, pred, y, step=step, out_dir=out_dir, pred_int=pred_int)
-            run_validation(ema_net, val_cases, step=step, out_dir=out_dir, device=device, amp_dtype=amp_dtype)
+            run_validation(ema_net, val_cases, step=step, out_dir=out_dir, device=device, amp_dtype=amp_dtype, writer=writer)
 
         if step % args.save_every == 0 or step == args.steps:
             torch.save(ema_net.state_dict(), out_dir / f"lama_screentone_step{step:06d}.pt")
