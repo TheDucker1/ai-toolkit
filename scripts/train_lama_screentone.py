@@ -1934,32 +1934,44 @@ class ScreentoneInpaintLoss(nn.Module):
 
 
 class DualScalePatchDiscriminator(nn.Module):
-    """Lightweight (~150k param) Spectral-Norm PatchGAN operating at BOTH 1x (dot sharpness/phase)
-    and 1/4x zoomed-out (moire/brightness box detector). Discarded at inference."""
+    """Mask-Conditioned (~155k param) Spectral-Norm PatchGAN operating at BOTH 1x (dot sharpness/
+    black-floor/phase) and 1/4x zoomed-out (moire/brightness box detector). Discarded at inference.
+    Takes [img, mask_neg] (2 ch) identically on real (gt, mask_neg) and fake (comp, mask_neg) so
+    mask_neg tells D the exact hole boundary to scrutinize without leaking real/fake identity."""
 
-    def __init__(self):
+    def __init__(self, in_ch: int = 2):
         super().__init__()
         sn = nn.utils.spectral_norm
-        self.d_1x = nn.Sequential(
-            sn(nn.Conv2d(1, 32, 4, stride=2, padding=1)),
-            nn.LeakyReLU(0.2, inplace=True),
-            sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)),
-            nn.LeakyReLU(0.2, inplace=True),
-            sn(nn.Conv2d(64, 128, 4, stride=2, padding=1)),
-            nn.LeakyReLU(0.2, inplace=True),
+        self.d_1x = nn.ModuleList([
+            nn.Sequential(sn(nn.Conv2d(in_ch, 32, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
+            nn.Sequential(sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
+            nn.Sequential(sn(nn.Conv2d(64, 128, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
             sn(nn.Conv2d(128, 1, 3, stride=1, padding=1)),
-        )
-        self.d_4x = nn.Sequential(
-            sn(nn.Conv2d(1, 32, 4, stride=2, padding=1)),
-            nn.LeakyReLU(0.2, inplace=True),
-            sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)),
-            nn.LeakyReLU(0.2, inplace=True),
+        ])
+        self.d_4x = nn.ModuleList([
+            nn.Sequential(sn(nn.Conv2d(in_ch, 32, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
+            nn.Sequential(sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
             sn(nn.Conv2d(64, 1, 3, stride=1, padding=1)),
-        )
+        ])
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x4 = F.avg_pool2d(x, kernel_size=4, stride=4)
-        return self.d_1x(x), self.d_4x(x4)
+    @staticmethod
+    def _run_branch(layers: nn.ModuleList, x: torch.Tensor, return_feats: bool):
+        feats = []
+        h = x
+        for i, lay in enumerate(layers):
+            h = lay(h)
+            if return_feats and i < len(layers) - 1:
+                feats.append(h)
+        return h, feats
+
+    def forward(self, img: torch.Tensor, mask_neg: torch.Tensor, return_feats: bool = False):
+        x1 = torch.cat([img, mask_neg], dim=1)
+        x4 = F.avg_pool2d(x1, kernel_size=4, stride=4)
+        o1, f1 = self._run_branch(self.d_1x, x1, return_feats)
+        o4, f4 = self._run_branch(self.d_4x, x4, return_feats)
+        if return_feats:
+            return o1, o4, f1 + f4
+        return o1, o4
 
 
 # ---------------------------------------------------------------------------
@@ -2250,8 +2262,9 @@ def parse_args():
     ap.add_argument("--steps", type=int, default=30000)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--min-lr", type=float, default=1e-5)
-    ap.add_argument("--gan-weight", type=float, default=0.0, help="Optional Dual-Scale (1x + 1/4x) PatchGAN hinge loss weight (e.g. 0.02)")
-    ap.add_argument("--gan-start", type=int, default=500, help="Step to start enabling PatchGAN loss on generator")
+    ap.add_argument("--gan-weight", type=float, default=0.0, help="Optional Mask-Conditioned Dual-Scale (1x + 1/4x) PatchGAN hinge loss weight (e.g. 0.015)")
+    ap.add_argument("--fm-weight", type=float, default=10.0, help="Discriminator Feature Matching L1 weight when --gan-weight > 0 (default 10.0)")
+    ap.add_argument("--gan-start", type=int, default=500, help="Step to start enabling PatchGAN + FM loss on generator (lets D warm up first)")
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--log-every", type=int, default=25, help="Print & TensorBoard log interval in steps")
     ap.add_argument("--val-every", type=int, default=1000)
@@ -2353,9 +2366,14 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.min_lr)
 
     disc = DualScalePatchDiscriminator().to(device) if args.gan_weight > 0.0 else None
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=args.lr * 1.5, betas=(0.0, 0.99), weight_decay=1e-4) if disc is not None else None
+    d_lr = max(args.lr * 2.0, 1.5e-4)
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=d_lr, betas=(0.0, 0.99), weight_decay=1e-4) if disc is not None else None
     if disc is not None:
-        print(f"DualScalePatchDiscriminator enabled: {sum(p.numel() for p in disc.parameters()):,} params | weight={args.gan_weight} (start={args.gan_start})", flush=True)
+        print(
+            f"DualScalePatchDiscriminator (mask-cond + FM) enabled: {sum(p.numel() for p in disc.parameters()):,} params "
+            f"| gan_w={args.gan_weight} fm_w={args.fm_weight} d_lr={d_lr:.1e} (start={args.gan_start})",
+            flush=True,
+        )
 
     start_step = 0
     state_path = out_dir / "training_state.pt"
@@ -2377,7 +2395,7 @@ def main():
     if start_step == 0:
         run_validation(ema_net, val_cases, step=0, out_dir=out_dir, device=device, amp_dtype=amp_dtype, writer=writer)
 
-    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "gan": 0.0, "d_loss": 0.0}
+    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "gan": 0.0, "fm": 0.0, "d_loss": 0.0}
     n_acc = 0
     t0 = time.time()
     print(f"Starting training loop at step {start_step + 1}..{args.steps} (log_every={args.log_every})...", flush=True)
@@ -2413,18 +2431,29 @@ def main():
                 loss = loss + args.int_weight * l_int
                 int_val = l_int.item()
 
-            # Optional Dual-Scale (1x + 1/4x zoomed-out) PatchGAN critic on comp vs gt
+            # Optional Mask-Conditioned Dual-Scale (1x + 1/4x zoomed-out) PatchGAN + Feature Matching (LaMa-style)
             gan_val = 0.0
+            fm_val = 0.0
             if disc is not None:
                 comp = y.float() * (1.0 - m_neg.float()) + pred.float() * m_neg.float()
+                # Exact LaMa patch labels: ONLY patches overlapping mask_neg are fake on comp (zero contradictory labels outside!)
+                m1 = (F.max_pool2d(m_neg.float(), kernel_size=8, stride=8) > 0.0).float()
+                m4 = (F.max_pool2d(m_neg.float(), kernel_size=16, stride=16) > 0.0).float()
                 if step >= args.gan_start:
                     for p_d in disc.parameters():
                         p_d.requires_grad_(False)
                     with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
-                        g1, g4 = disc(comp)
-                    l_gan = -0.5 * (g1.float().mean() + g4.float().mean())
-                    loss = loss + args.gan_weight * l_gan
+                        with torch.no_grad():
+                            _, _, r_feats = disc(y.float(), m_neg.float(), return_feats=True)
+                        g1, g4, f_feats = disc(comp, m_neg.float(), return_feats=True)
+                    l_gan = -0.5 * (
+                        (g1.float() * m1).sum() / m1.sum().clamp_min(1.0)
+                        + (g4.float() * m4).sum() / m4.sum().clamp_min(1.0)
+                    )
+                    l_fm = sum((ff.float() - rf.float()).abs().mean() for ff, rf in zip(f_feats, r_feats)) / float(len(f_feats))
+                    loss = loss + args.gan_weight * l_gan + args.fm_weight * l_fm
                     gan_val = l_gan.item()
+                    fm_val = l_fm.item()
                     for p_d in disc.parameters():
                         p_d.requires_grad_(True)
 
@@ -2432,18 +2461,23 @@ def main():
 
             if disc is not None:
                 with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
-                    r1, r4 = disc(y.float())
-                    f1, f4 = disc(comp.detach())
-                l_d = 0.25 * (
-                    F.relu(1.0 - r1.float()).mean() + F.relu(1.0 + f1.float()).mean()
-                    + F.relu(1.0 - r4.float()).mean() + F.relu(1.0 + f4.float()).mean()
-                )
+                    r1, r4 = disc(y.float(), m_neg.float())
+                    f1, f4 = disc(comp.detach(), m_neg.float())
+                # Real on gt everywhere (weighted on hole/seam); on comp, FAKE strictly on m1/m4, REAL outside!
+                l_d1 = (F.relu(1.0 - r1.float()) * m1).sum() / m1.sum().clamp_min(1.0) + (
+                    F.relu(1.0 + f1.float()) * m1
+                ).sum() / m1.sum().clamp_min(1.0)
+                l_d4 = (F.relu(1.0 - r4.float()) * m4).sum() / m4.sum().clamp_min(1.0) + (
+                    F.relu(1.0 + f4.float()) * m4
+                ).sum() / m4.sum().clamp_min(1.0)
+                l_d = 0.25 * (l_d1 + l_d4)
                 scaler.scale(l_d / args.grad_accum).backward()
                 running["d_loss"] += l_d.item() / args.grad_accum
 
             running["loss"] += loss.item() / args.grad_accum
             running["int"] += int_val / args.grad_accum
             running["gan"] += gan_val / args.grad_accum
+            running["fm"] += fm_val / args.grad_accum
             for k, v in st.items():
                 running[k] += v / args.grad_accum
 
@@ -2469,7 +2503,7 @@ def main():
             int_rmse = math.sqrt(max(avg["int"], 0.0))
             int_w = args.int_weight * avg["int"]
             int_s = f" int_l2={avg['int']:.5f}[w={int_w:.4f},rmse={int_rmse:.4f}]" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
-            gan_s = f" gan={avg['gan']:.3f} d={avg['d_loss']:.3f}" if disc is not None else ""
+            gan_s = f" gan={avg['gan']:.3f} fm={avg['fm']:.4f} d={avg['d_loss']:.3f}" if disc is not None else ""
             print(
                 f"step {step:6d}/{args.steps} | lr={lr_now:.2e} | {it_s:.2f} step/s | "
                 f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f}{int_s}{gan_s})",
@@ -2487,6 +2521,7 @@ def main():
                     writer.add_scalar("train/int_rmse", int_rmse, step)
                 if disc is not None:
                     writer.add_scalar("train/gan", avg["gan"], step)
+                    writer.add_scalar("train/fm", avg["fm"], step)
                     writer.add_scalar("train/d_loss", avg["d_loss"], step)
                 writer.flush()
             running = {k: 0.0 for k in running}
