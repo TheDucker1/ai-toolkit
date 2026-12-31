@@ -2208,7 +2208,7 @@ def parse_args():
     ap.add_argument("--arch", type=str, default="axial_vit", choices=["axial_vit", "herm2x_vit", "v4_ctr2x", "ffc", "patch4_rope"], help="Model architecture")
     ap.add_argument("--fft-pad", type=int, default=2, help="Centered FFT oversampling factor for herm2x_vit / v4_ctr2x (default 2 -> 512x512 on 256 crop)")
     ap.add_argument("--fu-k", type=int, default=3, help="FFT conv kernel size for v4_ctr2x (default 3)")
-    ap.add_argument("--int-weight", type=float, default=0.5, help="Exact synthetic gt_density L1 loss weight for herm2x_vit (0 on real data)")
+    ap.add_argument("--int-weight", type=float, default=15.0, help="Hole-weighted L2 (MSE) synthetic gt_density loss weight for axial_vit/herm2x_vit (0 on real data; ~15 balances MSE against l1 + 2*fft)")
     ap.add_argument("--dim", type=int, default=192, help="Hidden dim for patch4_rope (default 192)")
     ap.add_argument("--depth", type=int, default=8, help="Transformer depth for patch4_rope (default 8)")
     ap.add_argument("--crop-size", type=int, default=256)
@@ -2376,9 +2376,9 @@ def main():
             int_val = 0.0
             if pred_int is not None and args.int_weight > 0.0:
                 # Strictly supervise Path 1 on synthetic samples with exact gt_dens ONLY (0 weight on real data!),
-                # heavily weighted on INFILL inside mask_neg (95% hole, 5% outside context)
+                # using hole-weighted L2 (MSE: 95% inside mask_neg, 5% outside) for continuous intensity infill.
                 w_int = (0.05 + 0.95 * m_neg.float()) * has_int.view(-1, 1, 1, 1)
-                l_int = ((pred_int.float() - y_int.float()).abs() * w_int).sum() / w_int.sum().clamp_min(1.0)
+                l_int = (((pred_int.float() - y_int.float()) ** 2) * w_int).sum() / w_int.sum().clamp_min(1.0)
                 loss = loss + args.int_weight * l_int
                 int_val = l_int.item()
 
@@ -2435,7 +2435,9 @@ def main():
             it_s = float(n_acc) / max(time.time() - t0, 1e-5)
             avg = {k: v / max(n_acc, 1) for k, v in running.items()}
             lr_now = sched.get_last_lr()[0]
-            int_s = f" int={avg['int']:.4f}" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
+            int_rmse = math.sqrt(max(avg["int"], 0.0))
+            int_w = args.int_weight * avg["int"]
+            int_s = f" int_l2={avg['int']:.5f}[w={int_w:.4f},rmse={int_rmse:.4f}]" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
             gan_s = f" gan={avg['gan']:.3f} d={avg['d_loss']:.3f}" if disc is not None else ""
             print(
                 f"step {step:6d}/{args.steps} | lr={lr_now:.2e} | {it_s:.2f} step/s | "
@@ -2449,7 +2451,9 @@ def main():
                 writer.add_scalar("train/lr", lr_now, step)
                 writer.add_scalar("train/step_per_sec", it_s, step)
                 if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)):
-                    writer.add_scalar("train/int", avg["int"], step)
+                    writer.add_scalar("train/int_l2", avg["int"], step)
+                    writer.add_scalar("train/int_weighted", int_w, step)
+                    writer.add_scalar("train/int_rmse", int_rmse, step)
                 if disc is not None:
                     writer.add_scalar("train/gan", avg["gan"], step)
                     writer.add_scalar("train/d_loss", avg["d_loss"], step)
