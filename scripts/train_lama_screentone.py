@@ -789,14 +789,14 @@ class BottleneckPatchEmbed(nn.Module):
 
 
 class Patch16IntensityViT(nn.Module):
-    """JiT-style Patch-16 2D-RoPE SwiGLU ViT (~196k params):
-      - Low-rank BottleneckPatchEmbed (p=16 -> pca=24 -> dim=64)
-      - 3x TinyViTBlock (2D-RoPE + QK-Norm + SwiGLU)
+    """JiT-style Patch-16 2D-RoPE SwiGLU ViT:
+      - Low-rank BottleneckPatchEmbed (p=16 -> pca=32 -> dim=128)
+      - 6x TinyViTBlock (2D-RoPE + QK-Norm + SwiGLU)
       - RMSNorm + 4-stage progressive Bilinear+Conv3x3 decoder (no GroupNorm so DC luminance is preserved,
         zero 16x16 patch seam artifacts!) -> f_int (16ch)
       - Lightweight 1x1 linear probe strictly for synthetic gt_dens hole-infill supervision."""
 
-    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 24, dim: int = 64, depth: int = 3, heads: int = 4, out_ch: int = 16):
+    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 32, dim: int = 128, depth: int = 6, heads: int = 4, out_ch: int = 16):
         super().__init__()
         assert patch_size == 16, "Patch16IntensityViT progressive decoder expects patch_size=16 (4x 2x upsample)"
         self.patch_size = patch_size
@@ -817,10 +817,10 @@ class Patch16IntensityViT(nn.Module):
             return nn.Sequential(*layers)
 
         self.dec = nn.Sequential(
-            _up(dim, 48, act=True),
+            _up(dim, 64, act=True),
+            _up(64, 48, act=True),
             _up(48, 32, act=True),
-            _up(32, 24, act=True),
-            _up(24, out_ch, act=False),
+            _up(32, out_ch, act=False),
         )
         # Lightweight 1x1 linear probe strictly for synthetic intensity supervision (not fed to merger!)
         self.int_probe = nn.Conv2d(out_ch, 1, 1)
@@ -1088,12 +1088,15 @@ class AxialFreqViTNet(nn.Module):
         )
         self.pos_enc = LearnedPosEncoder(base, cond_dim=cond_dim)
         self.ffc = nn.ModuleList([AxialFFCResBlock(base, cond_dim=cond_dim, dilation=d, grad_ckpt=grad_ckpt) for d in dilations])
-        self.int_vit = Patch16IntensityViT(in_ch=in_ch, dim=64, depth=3, heads=4, out_ch=16)
-        self.head = nn.Sequential(
+        self.int_vit = Patch16IntensityViT(in_ch=in_ch, pca_dim=32, dim=128, depth=6, heads=4, out_ch=16)
+        # Normalize/center h_tone BEFORE concat (strips global DC drift across resolutions), then plain Conv-SiLU
+        # merger with NO GroupNorm after concat so f_int intensity passes through untouched
+        self.tone_norm = nn.GroupNorm(8, base)
+        self.merge_head = nn.Sequential(
             nn.Conv2d(base + 16, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
             nn.SiLU(inplace=True),
-            SimpleResBlock(base),
+            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
+            nn.SiLU(inplace=True),
             nn.Conv2d(base, 1, 3, padding=1, padding_mode="reflect"),
         )
 
@@ -1104,7 +1107,7 @@ class AxialFreqViTNet(nn.Module):
         for blk in self.ffc:
             h = blk(h, masks, cond)
         f_int, pred_int = self.int_vit(x, return_probe=return_int)
-        pred = torch.sigmoid(self.head(torch.cat([h, f_int], dim=1)))
+        pred = torch.sigmoid(self.merge_head(torch.cat([self.tone_norm(h), f_int], dim=1)))
         if return_int:
             return pred, pred_int
         return pred
@@ -1750,11 +1753,16 @@ class MixedScreentoneExtenderDataset(Dataset):
                 if len(ys_n) > 0:
                     y0n, y1n, x0n, x1n = int(ys_n.min()), int(ys_n.max()), int(xs_n.min()), int(xs_n.max())
                     margin = 20
-                    if rng.random() < 0.65:
+                    r_clut = rng.random()
+                    if r_clut < 0.55:
                         other, other_d = s_gen.sample_field_with_density(cs, cs, rng)
-                    else:
+                    elif r_clut < 0.80:
                         other = np.full((cs, cs), 255.0, dtype=np.float32)
                         other_d = np.full((cs, cs), 255.0, dtype=np.float32)
+                    else:
+                        # Solid black manga hair / dark panel clutter outside mask_neg
+                        other = np.zeros((cs, cs), dtype=np.float32)
+                        other_d = np.zeros((cs, cs), dtype=np.float32)
                     side = rng.choice(["top", "bottom", "left", "right"])
                     if side == "top" and y0n > margin + 24:
                         cut = rng.randint(20, y0n - margin)
@@ -1769,8 +1777,8 @@ class MixedScreentoneExtenderDataset(Dataset):
                         cut = rng.randint(x1n + margin, cs - 20)
                         target[:, cut:] = other[:, cut:]; gt_dens[:, cut:] = other_d[:, cut:]; cv2.line(target, (cut, 0), (cut, cs), 0.0, 2); mask_pos[:, cut:] = 0
 
-        # Optional distractor white clouds ONLY OUTSIDE mask_neg
-        if rng.random() < 0.40:
+        # Optional distractor white clouds & solid-black ink/hair shapes ONLY OUTSIDE mask_neg
+        if rng.random() < 0.35:
             cloud_mask = np.zeros((cs, cs), dtype=np.uint8)
             for _ in range(rng.randint(1, 3)):
                 cx, cy = rng.randint(0, cs - 1), rng.randint(0, cs - 1)
@@ -1779,6 +1787,19 @@ class MixedScreentoneExtenderDataset(Dataset):
             cloud_mask &= (mask_neg == 0).astype(np.uint8)
             target[cloud_mask > 0] = 255.0
             gt_dens[cloud_mask > 0] = 255.0
+        if rng.random() < 0.35:
+            ink_mask = np.zeros((cs, cs), dtype=np.uint8)
+            for _ in range(rng.randint(1, 3)):
+                cx, cy = rng.randint(0, cs - 1), rng.randint(0, cs - 1)
+                rx, ry = rng.randint(14, 52), rng.randint(10, 32)
+                cv2.ellipse(ink_mask, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
+            # Keep a small 4px tone ring around mask_neg when possible so hole tone remains observable
+            near_hole = cv2.dilate(mask_neg, np.ones((9, 9), np.uint8)) > 0
+            ink_mask &= ((mask_neg == 0) & (~near_hole)).astype(np.uint8)
+            if ink_mask.any():
+                target[ink_mask > 0] = 0.0
+                gt_dens[ink_mask > 0] = 0.0
+                mask_pos[ink_mask > 0] = 0
 
         # 50% Drafted-Line Mode vs 50% Blank-Hole Mode inside mask_neg
         img_in = target.copy()
