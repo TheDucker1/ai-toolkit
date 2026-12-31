@@ -773,31 +773,58 @@ class TinyViTBlock(nn.Module):
         return x + self.w_down(F.silu(gate) * up)
 
 
-class Patch16IntensityViT(nn.Module):
-    """~170k-param Patch-16 2D-RoPE SwiGLU ViT outputting f_int (16ch) + lightweight 1x1 training probe."""
+class BottleneckPatchEmbed(nn.Module):
+    """JiT-style (arXiv:2511.13720) low-rank linear patch embedding: Conv(p, s=p, bias=False) -> Conv(1x1)."""
 
-    def __init__(self, in_ch: int = 3, dim: int = 64, depth: int = 3, heads: int = 4, out_ch: int = 16):
+    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 24, embed_dim: int = 64):
         super().__init__()
-        self.patch_in = nn.Conv2d(in_ch, dim, 16, stride=16)
+        self.patch_size = patch_size
+        self.proj1 = nn.Conv2d(in_ch, pca_dim, kernel_size=patch_size, stride=patch_size, bias=False)
+        self.proj2 = nn.Conv2d(pca_dim, embed_dim, kernel_size=1, stride=1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+        t = self.proj2(self.proj1(x))
+        gh, gw = t.shape[2], t.shape[3]
+        return t.flatten(2).transpose(1, 2), gh, gw
+
+
+class Patch16IntensityViT(nn.Module):
+    """JiT-style Patch-16 2D-RoPE SwiGLU ViT (~280k params):
+      - Low-rank BottleneckPatchEmbed (p=16 -> pca=24 -> dim=64)
+      - 3x TinyViTBlock (2D-RoPE + QK-Norm + SwiGLU)
+      - RMSNorm + low-rank JiT Unpatchify (ZERO bilinear blur -> pixel-sharp seams!) -> f_int (16ch)
+      - Lightweight 1x1 linear probe strictly for synthetic gt_dens hole-infill supervision."""
+
+    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 24, dim: int = 64, depth: int = 3, heads: int = 4, out_ch: int = 16):
+        super().__init__()
+        self.patch_size = patch_size
+        self.out_ch = out_ch
+        self.patch_embed = BottleneckPatchEmbed(in_ch=in_ch, patch_size=patch_size, pca_dim=pca_dim, embed_dim=dim)
         self.blocks = nn.ModuleList([TinyViTBlock(dim=dim, heads=heads) for _ in range(depth)])
-        self.norm = nn.LayerNorm(dim)
-        self.up1 = nn.Sequential(nn.Conv2d(dim, 32, 3, padding=1, padding_mode="reflect"), nn.GroupNorm(8, 32), nn.SiLU(inplace=True))
-        self.up2 = nn.Sequential(nn.Conv2d(32, out_ch, 3, padding=1, padding_mode="reflect"), nn.GroupNorm(8, out_ch), nn.SiLU(inplace=True))
+        self.norm_final = nn.RMSNorm(dim)
+        # Low-rank JiT unpatchify mirroring BottleneckPatchEmbed (zero bilinear interpolation blur!)
+        self.unpatch1 = nn.Linear(dim, 32, bias=False)
+        self.unpatch2 = nn.Linear(32, patch_size * patch_size * out_ch, bias=True)
         # Lightweight 1x1 linear probe strictly for synthetic intensity supervision (not fed to merger!)
         self.int_probe = nn.Conv2d(out_ch, 1, 1)
 
+    def _unpatchify(self, tok: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
+        B = tok.shape[0]
+        p = self.patch_size
+        c = self.out_ch
+        x = tok.reshape(B, gh, gw, p, p, c)
+        return torch.einsum("bhwpqc->bchpwq", x).reshape(B, c, gh * p, gw * p)
+
     def forward(self, x: torch.Tensor, return_probe: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, C, H, W = x.shape
-        ph, pw = (16 - H % 16) % 16, (16 - W % 16) % 16
+        p = self.patch_size
+        ph, pw = (p - H % p) % p, (p - W % p) % p
         xp = F.pad(x, (0, pw, 0, ph), mode="reflect") if (ph or pw) else x
-        t = self.patch_in(xp)
-        gh, gw = t.shape[2], t.shape[3]
-        tok = t.flatten(2).transpose(1, 2)
+        tok, gh, gw = self.patch_embed(xp)
         for blk in self.blocks:
             tok = blk(tok, gh, gw)
-        feat = self.norm(tok).transpose(1, 2).reshape(B, -1, gh, gw)
-        u1 = self.up1(F.interpolate(feat, size=(gh * 4, gw * 4), mode="bilinear", align_corners=False))
-        f_int = self.up2(F.interpolate(u1, size=(H, W), mode="bilinear", align_corners=False))
+        tok = self.unpatch2(self.unpatch1(self.norm_final(tok)))
+        f_int = self._unpatchify(tok, gh, gw)[:, :, :H, :W]
         pred_int = torch.sigmoid(self.int_probe(f_int)) if return_probe else None
         return f_int, pred_int
 
