@@ -789,31 +789,41 @@ class BottleneckPatchEmbed(nn.Module):
 
 
 class Patch16IntensityViT(nn.Module):
-    """JiT-style Patch-16 2D-RoPE SwiGLU ViT (~280k params):
+    """JiT-style Patch-16 2D-RoPE SwiGLU ViT (~196k params):
       - Low-rank BottleneckPatchEmbed (p=16 -> pca=24 -> dim=64)
       - 3x TinyViTBlock (2D-RoPE + QK-Norm + SwiGLU)
-      - RMSNorm + low-rank JiT Unpatchify (ZERO bilinear blur -> pixel-sharp seams!) -> f_int (16ch)
+      - RMSNorm + 4-stage progressive Bilinear+Conv3x3 decoder (no GroupNorm so DC luminance is preserved,
+        zero 16x16 patch seam artifacts!) -> f_int (16ch)
       - Lightweight 1x1 linear probe strictly for synthetic gt_dens hole-infill supervision."""
 
     def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 24, dim: int = 64, depth: int = 3, heads: int = 4, out_ch: int = 16):
         super().__init__()
+        assert patch_size == 16, "Patch16IntensityViT progressive decoder expects patch_size=16 (4x 2x upsample)"
         self.patch_size = patch_size
+        self.dim = dim
         self.out_ch = out_ch
         self.patch_embed = BottleneckPatchEmbed(in_ch=in_ch, patch_size=patch_size, pca_dim=pca_dim, embed_dim=dim)
         self.blocks = nn.ModuleList([TinyViTBlock(dim=dim, heads=heads) for _ in range(depth)])
         self.norm_final = nn.RMSNorm(dim)
-        # Low-rank JiT unpatchify mirroring BottleneckPatchEmbed (zero bilinear interpolation blur!)
-        self.unpatch1 = nn.Linear(dim, 32, bias=False)
-        self.unpatch2 = nn.Linear(32, patch_size * patch_size * out_ch, bias=True)
+        # 4-stage progressive upsampler (16->32->64->128->256): eliminates 16x16 unpatchify mosaic while
+        # keeping sharp multi-tone seams via Conv3x3 at every scale (no GroupNorm -> exact DC intensity preserved)
+        def _up(ci: int, co: int, act: bool = True) -> nn.Sequential:
+            layers: list[nn.Module] = [
+                nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+                nn.Conv2d(ci, co, 3, padding=1, padding_mode="reflect"),
+            ]
+            if act:
+                layers.append(nn.SiLU(inplace=True))
+            return nn.Sequential(*layers)
+
+        self.dec = nn.Sequential(
+            _up(dim, 48, act=True),
+            _up(48, 32, act=True),
+            _up(32, 24, act=True),
+            _up(24, out_ch, act=False),
+        )
         # Lightweight 1x1 linear probe strictly for synthetic intensity supervision (not fed to merger!)
         self.int_probe = nn.Conv2d(out_ch, 1, 1)
-
-    def _unpatchify(self, tok: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
-        B = tok.shape[0]
-        p = self.patch_size
-        c = self.out_ch
-        x = tok.reshape(B, gh, gw, p, p, c)
-        return torch.einsum("bhwpqc->bchpwq", x).reshape(B, c, gh * p, gw * p)
 
     def forward(self, x: torch.Tensor, return_probe: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, C, H, W = x.shape
@@ -823,8 +833,8 @@ class Patch16IntensityViT(nn.Module):
         tok, gh, gw = self.patch_embed(xp)
         for blk in self.blocks:
             tok = blk(tok, gh, gw)
-        tok = self.unpatch2(self.unpatch1(self.norm_final(tok)))
-        f_int = self._unpatchify(tok, gh, gw)[:, :, :H, :W]
+        feat = self.norm_final(tok).transpose(1, 2).reshape(B, self.dim, gh, gw)
+        f_int = self.dec(feat)[:, :, :H, :W]
         pred_int = torch.sigmoid(self.int_probe(f_int)) if return_probe else None
         return f_int, pred_int
 
