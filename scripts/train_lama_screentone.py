@@ -1974,6 +1974,45 @@ class DualScalePatchDiscriminator(nn.Module):
         return o1, o4
 
 
+class DINOv3ZoomPerceptualLoss(nn.Module):
+    """Frozen DINOv3 patch-token perceptual loss on the 4x zoomed-out view (avg_pool2d(4) -> 256).
+    Uses unit-sphere chord distance ||norm(fa) - norm(fb)||_2 across layers (3, 6, 9) so gradients stay
+    linear down to <1/255 intensity shifts without blurring 1x halftone dots (1x L1 + FFT preserve sharpness).
+    Works identically on both synthetic and real manga. Discarded at inference."""
+
+    def __init__(self, device: str = "cuda", dtype: torch.dtype | None = torch.bfloat16, scale: int = 4, layers: tuple[int, ...] = (3, 6, 9)):
+        super().__init__()
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from toolkit.manga_lineart_dataloader_pack.draft_filter import DINOv3DraftFilter
+
+        df = DINOv3DraftFilter(device=device)
+        self.dtype = dtype or torch.float32
+        self.scale = scale
+        self.layers = layers
+        self.num_prefix = df.num_prefix
+        self.backbone = df.backbone.to(device=device, dtype=self.dtype).eval().requires_grad_(False)
+        self.register_buffer("mean", df.mean.to(device=device, dtype=torch.float32))
+        self.register_buffer("std", df.std.to(device=device, dtype=torch.float32))
+
+    def forward(self, comp: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        H, W = comp.shape[-2:]
+        a = F.interpolate(F.avg_pool2d(comp.float(), self.scale, self.scale), size=(H, W), mode="bilinear", align_corners=False)
+        b = F.interpolate(F.avg_pool2d(target.float(), self.scale, self.scale), size=(H, W), mode="bilinear", align_corners=False)
+        xa = ((a.repeat(1, 3, 1, 1) - self.mean) / self.std).to(self.dtype)
+        xb = ((b.repeat(1, 3, 1, 1) - self.mean) / self.std).to(self.dtype)
+        with torch.no_grad():
+            hb = self.backbone(pixel_values=xb, output_hidden_states=True).hidden_states
+        ha = self.backbone(pixel_values=xa, output_hidden_states=True).hidden_states
+        tot = comp.new_zeros((), dtype=torch.float32)
+        for li in self.layers:
+            fa = F.normalize(ha[li][:, self.num_prefix :, :].float(), dim=-1)
+            fb = F.normalize(hb[li][:, self.num_prefix :, :].float(), dim=-1)
+            tot = tot + torch.sqrt(((fa - fb) ** 2).sum(dim=-1) + 1e-6).mean()
+        return tot / float(len(self.layers))
+
+
 # ---------------------------------------------------------------------------
 # 6. Dataloader Preview & Training Entrypoint
 # ---------------------------------------------------------------------------
@@ -2265,6 +2304,8 @@ def parse_args():
     ap.add_argument("--gan-weight", type=float, default=0.0, help="Optional Mask-Conditioned Dual-Scale (1x + 1/4x) PatchGAN hinge loss weight (e.g. 0.015)")
     ap.add_argument("--fm-weight", type=float, default=10.0, help="Discriminator Feature Matching L1 weight when --gan-weight > 0 (default 10.0)")
     ap.add_argument("--gan-start", type=int, default=500, help="Step to start enabling PatchGAN + FM loss on generator (lets D warm up first)")
+    ap.add_argument("--dino-weight", type=float, default=0.0, help="Optional DINOv3 L3,6,9 4x zoomed-out patch-token perceptual loss weight (e.g. 0.25)")
+    ap.add_argument("--dino-scale", type=int, default=4, help="Downsample factor before DINOv3 perceptual loss (default 4 -> squint/zoomed-out view)")
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--log-every", type=int, default=25, help="Print & TensorBoard log interval in steps")
     ap.add_argument("--val-every", type=int, default=1000)
@@ -2375,6 +2416,10 @@ def main():
             flush=True,
         )
 
+    dino_crit = DINOv3ZoomPerceptualLoss(device=device, dtype=amp_dtype, scale=args.dino_scale) if args.dino_weight > 0.0 else None
+    if dino_crit is not None:
+        print(f"DINOv3ZoomPerceptualLoss enabled: scale={args.dino_scale}x | weight={args.dino_weight} | layers={dino_crit.layers}", flush=True)
+
     start_step = 0
     state_path = out_dir / "training_state.pt"
     if args.auto_resume and state_path.exists():
@@ -2395,7 +2440,7 @@ def main():
     if start_step == 0:
         run_validation(ema_net, val_cases, step=0, out_dir=out_dir, device=device, amp_dtype=amp_dtype, writer=writer)
 
-    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "gan": 0.0, "fm": 0.0, "d_loss": 0.0}
+    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "dino": 0.0, "gan": 0.0, "fm": 0.0, "d_loss": 0.0}
     n_acc = 0
     t0 = time.time()
     print(f"Starting training loop at step {start_step + 1}..{args.steps} (log_every={args.log_every})...", flush=True)
@@ -2431,11 +2476,20 @@ def main():
                 loss = loss + args.int_weight * l_int
                 int_val = l_int.item()
 
+            # Optional DINOv3 4x zoomed-out patch-token perceptual loss (synthetic + real manga!)
+            dino_val = 0.0
+            comp = None
+            if dino_crit is not None or disc is not None:
+                comp = y.float() * (1.0 - m_neg.float()) + pred.float() * m_neg.float()
+            if dino_crit is not None:
+                l_dino = dino_crit(comp, y.float())
+                loss = loss + args.dino_weight * l_dino
+                dino_val = l_dino.item()
+
             # Optional Mask-Conditioned Dual-Scale (1x + 1/4x zoomed-out) PatchGAN + Feature Matching (LaMa-style)
             gan_val = 0.0
             fm_val = 0.0
             if disc is not None:
-                comp = y.float() * (1.0 - m_neg.float()) + pred.float() * m_neg.float()
                 # Exact LaMa patch labels: ONLY patches overlapping mask_neg are fake on comp (zero contradictory labels outside!)
                 m1 = (F.max_pool2d(m_neg.float(), kernel_size=8, stride=8) > 0.0).float()
                 m4 = (F.max_pool2d(m_neg.float(), kernel_size=16, stride=16) > 0.0).float()
@@ -2476,6 +2530,7 @@ def main():
 
             running["loss"] += loss.item() / args.grad_accum
             running["int"] += int_val / args.grad_accum
+            running["dino"] += dino_val / args.grad_accum
             running["gan"] += gan_val / args.grad_accum
             running["fm"] += fm_val / args.grad_accum
             for k, v in st.items():
@@ -2503,10 +2558,11 @@ def main():
             int_rmse = math.sqrt(max(avg["int"], 0.0))
             int_w = args.int_weight * avg["int"]
             int_s = f" int_l2={avg['int']:.5f}[w={int_w:.4f},rmse={int_rmse:.4f}]" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
+            dino_s = f" dino={avg['dino']:.4f}[w={args.dino_weight*avg['dino']:.4f}]" if dino_crit is not None else ""
             gan_s = f" gan={avg['gan']:.3f} fm={avg['fm']:.4f} d={avg['d_loss']:.3f}" if disc is not None else ""
             print(
                 f"step {step:6d}/{args.steps} | lr={lr_now:.2e} | {it_s:.2f} step/s | "
-                f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f}{int_s}{gan_s})",
+                f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f}{int_s}{dino_s}{gan_s})",
                 flush=True,
             )
             if writer is not None:
@@ -2519,6 +2575,9 @@ def main():
                     writer.add_scalar("train/int_l2", avg["int"], step)
                     writer.add_scalar("train/int_weighted", int_w, step)
                     writer.add_scalar("train/int_rmse", int_rmse, step)
+                if dino_crit is not None:
+                    writer.add_scalar("train/dino", avg["dino"], step)
+                    writer.add_scalar("train/dino_weighted", args.dino_weight * avg["dino"], step)
                 if disc is not None:
                     writer.add_scalar("train/gan", avg["gan"], step)
                     writer.add_scalar("train/fm", avg["fm"], step)
