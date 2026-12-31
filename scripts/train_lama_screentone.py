@@ -41,8 +41,10 @@ cv2.setNumThreads(0)
 cv2.ocl.setUseOpenCL(False)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SCRIPTS_DIR = Path(__file__).resolve().parent
+for _p in (str(REPO_ROOT), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 # ---------------------------------------------------------------------------
 # 1. Final Model Architecture (imported from standalone `mangatone` package)
@@ -442,22 +444,186 @@ def mine_real_manga_tones(
 # 4. Mask & Drafted-Line Synthesis + Mixed Dataset
 # ---------------------------------------------------------------------------
 def draw_random_ink_lines(h: int, w: int, rng: random.Random) -> np.ndarray:
-    """Return white canvas (255) with black drafted manga ink strokes (0)."""
+    """Return white canvas (255) with black drafted manga ink strokes (0) — straight, curved, and hair-like contours."""
     canvas = np.full((h, w), 255, dtype=np.uint8)
-    for _ in range(rng.randint(2, 6)):
-        if rng.random() < 0.6:
+    for _ in range(rng.randint(2, 7)):
+        r = rng.random()
+        lw = rng.randint(1, 3)
+        if r < 0.35:
             p1 = (rng.randint(0, w - 1), rng.randint(0, h - 1))
             p2 = (rng.randint(0, w - 1), rng.randint(0, h - 1))
-            cv2.line(canvas, p1, p2, 0, rng.randint(1, 3), lineType=cv2.LINE_AA)
-        else:
+            cv2.line(canvas, p1, p2, 0, lw, lineType=cv2.LINE_AA)
+        elif r < 0.70:
             cx, cy = rng.randint(0, w - 1), rng.randint(0, h - 1)
-            rx, ry = rng.randint(15, w // 3), rng.randint(15, h // 3)
-            cv2.ellipse(canvas, (cx, cy), (rx, ry), rng.randint(0, 180), rng.randint(0, 180), rng.randint(180, 360), 0, rng.randint(1, 3), lineType=cv2.LINE_AA)
+            rx, ry = rng.randint(15, w // 2), rng.randint(15, h // 2)
+            a0 = rng.randint(0, 220)
+            cv2.ellipse(canvas, (cx, cy), (rx, ry), rng.randint(0, 180), a0, a0 + rng.randint(70, 220), 0, lw, lineType=cv2.LINE_AA)
+        else:
+            # Smooth multi-segment curved ink contour (hair strand / clothing fold)
+            x, y = float(rng.randint(0, w - 1)), float(rng.randint(0, h - 1))
+            ang = rng.uniform(0.0, 2.0 * math.pi)
+            pts = [(int(x), int(y))]
+            for _ in range(rng.randint(3, 6)):
+                ang += rng.uniform(-0.85, 0.85)
+                step = rng.uniform(min(h, w) * 0.08, min(h, w) * 0.22)
+                x = max(0.0, min(w - 1.0, x + math.cos(ang) * step))
+                y = max(0.0, min(h - 1.0, y + math.sin(ang) * step))
+                pts.append((int(x), int(y)))
+            cv2.polylines(canvas, [np.array(pts, dtype=np.int32)], False, 0, lw, lineType=cv2.LINE_AA)
     return canvas
 
 
+def _human_brush_mask(
+    h: int,
+    w: int,
+    rng: random.Random,
+    target_cov: float,
+    max_cov: float,
+    seed_mask: np.ndarray | None = None,
+    min_w: int = 16,
+    max_w: int | None = None,
+    max_strokes: int = 14,
+) -> np.ndarray:
+    """Freeform artist brush strokes with curved joints & rounded caps (adapted from manga_lineart pipeline)."""
+    canvas = Image.new("L", (w, h), 0)
+    seed_ys, seed_xs = (np.where(seed_mask > 0) if seed_mask is not None else (None, None))
+    has_seed = seed_ys is not None and len(seed_ys) > 0
+    area_denom = float(max(1, int(seed_mask.sum()))) if seed_mask is not None else float(h * w)
+    mw = max_w if max_w is not None else max(min_w + 8, min(h, w) // 4)
+
+    for _ in range(max_strokes):
+        cand = canvas.copy()
+        draw = ImageDraw.Draw(cand)
+        n_pts = rng.randint(2, 6)
+        brush_w = rng.randint(min_w, max(min_w, mw))
+        rad = brush_w // 2
+        if has_seed:
+            k = rng.randint(0, len(seed_ys) - 1)
+            x, y = int(seed_xs[k]), int(seed_ys[k])
+        else:
+            x, y = rng.randint(0, w - 1), rng.randint(0, h - 1)
+        pts = [(x, y)]
+        ang = rng.uniform(0.0, 2.0 * math.pi)
+        for _ in range(n_pts - 1):
+            ang += rng.uniform(-1.15, 1.15)
+            step = rng.uniform(min(h, w) * 0.05, min(h, w) * 0.22)
+            x = int(max(0, min(w - 1, x + math.cos(ang) * step)))
+            y = int(max(0, min(h - 1, y + math.sin(ang) * step)))
+            pts.append((x, y))
+        if len(pts) >= 2:
+            draw.line(pts, fill=255, width=brush_w, joint="curve")
+        for px, py in pts:
+            draw.ellipse((px - rad, py - rad, px + rad, py + rad), fill=255)
+        arr = np.asarray(cand, dtype=np.uint8) > 127
+        if seed_mask is not None:
+            arr = arr & (seed_mask > 0)
+        cov = float(arr.sum()) / area_denom
+        if cov > max_cov:
+            cur_arr = np.asarray(canvas, dtype=np.uint8) > 127
+            if seed_mask is not None:
+                cur_arr = cur_arr & (seed_mask > 0)
+            if float(cur_arr.sum()) / area_denom >= target_cov * 0.75:
+                break
+            continue
+        canvas = cand
+        if cov >= target_cov:
+            break
+    out = (np.asarray(canvas, dtype=np.uint8) > 127).astype(np.uint8)
+    if seed_mask is not None:
+        out &= (seed_mask > 0).astype(np.uint8)
+    return out
+
+
+def _organic_blob_mask(h: int, w: int, rng: random.Random, ratio: float) -> np.ndarray:
+    """Smoothly deformed organic hand-drawn blob (coarse noise + blur + low-freq boundary wobble)."""
+    np_rng = np.random.default_rng(rng.randint(0, 2**31 - 1))
+    gh, gw = max(4, h // 16), max(4, w // 16)
+    coarse = np_rng.random((max(2, gh // 2), max(2, gw // 2)), dtype=np.float32)
+    field = cv2.resize(coarse, (gw, gh), interpolation=cv2.INTER_CUBIC)
+    score = 0.70 * field + 0.30 * np_rng.random((gh, gw), dtype=np.float32)
+    pm = (score >= float(np.quantile(score, max(0.02, min(0.98, 1.0 - ratio))))).astype(np.float32)
+    raw = cv2.resize(pm, (w, h), interpolation=cv2.INTER_NEAREST)
+    blurred = cv2.GaussianBlur(raw, (0, 0), rng.uniform(5.0, 12.0))
+    wobble_c = np_rng.normal(0.0, 0.16, size=(max(4, h // 32), max(4, w // 32))).astype(np.float32)
+    wobble = cv2.resize(wobble_c, (w, h), interpolation=cv2.INTER_CUBIC)
+    comb = blurred + wobble
+    q = float(np.quantile(comb, max(0.02, min(0.98, 1.0 - ratio))))
+    return (comb >= q).astype(np.uint8)
+
+
+def sample_human_pos_mask(
+    avail_tone_mask: np.ndarray,
+    mask_neg: np.ndarray,
+    rng: random.Random,
+    force_active: bool = False,
+    allow_zero_prob: float = 0.35,
+) -> np.ndarray:
+    """Sample a realistic human-drawn mask_pos inside avail_tone_mask.
+    Crucially mixes small/medium rough brush dabs (5%-45%) with larger/full masks (50%-100%)
+    so the model treats mask_pos as a representative tone hint, NEVER as a hard segmentation boundary."""
+    h, w = avail_tone_mask.shape
+    avail = ((avail_tone_mask > 0) & (mask_neg == 0)).astype(np.uint8)
+    avail_area = int(avail.sum())
+    if avail_area < 64:
+        return np.zeros((h, w), dtype=np.uint8)
+    if (not force_active) and rng.random() < allow_zero_prob:
+        return np.zeros((h, w), dtype=np.uint8)
+
+    roll = rng.random()
+    if roll < 0.55:
+        # Rough human brush dab / 1-2 representative blobs (5% - 45% of available tone)
+        sub_roll = rng.random()
+        if sub_roll < 0.55:
+            tgt = rng.uniform(0.06, 0.42)
+            mp = _human_brush_mask(
+                h, w, rng, target_cov=tgt, max_cov=min(0.60, tgt + 0.18),
+                seed_mask=avail, min_w=14, max_w=max(24, min(h, w) // 4), max_strokes=rng.randint(1, 5),
+            )
+        elif sub_roll < 0.85:
+            # 1-2 rough painted ovals/dabs inside avail_tone_mask (just like a quick user brush dab)
+            ys, xs = np.where(avail > 0)
+            mp = np.zeros((h, w), dtype=np.uint8)
+            for _ in range(rng.randint(1, 2)):
+                k = rng.randint(0, len(ys) - 1)
+                cy, cx = int(ys[k]), int(xs[k])
+                rx = rng.randint(12, max(16, w // 4))
+                ry = rng.randint(12, max(16, h // 4))
+                cv2.ellipse(mp, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
+            mp &= avail
+        else:
+            mp = _organic_blob_mask(h, w, rng, ratio=rng.uniform(0.12, 0.45)) & avail
+    elif roll < 0.80:
+        # Medium partial brush fill (45% - 82% of available tone)
+        tgt = rng.uniform(0.45, 0.80)
+        mp = _human_brush_mask(
+            h, w, rng, target_cov=tgt, max_cov=0.92,
+            seed_mask=avail, min_w=20, max_w=max(32, min(h, w) // 3), max_strokes=12,
+        )
+    else:
+        # Full / near-full donor tone region (keeps full-segmentation UX sharp too)
+        mp = avail.copy()
+
+    # Fallback if random dab missed/too tiny (< 400 px = ~20x20, need >=3 screentone periods!)
+    min_pos_px = min(400, max(64, avail_area // 3))
+    if int(mp.sum()) < min_pos_px:
+        ys, xs = np.where(avail > 0)
+        k = rng.randint(0, len(ys) - 1)
+        cy, cx = int(ys[k]), int(xs[k])
+        cv2.circle(mp, (cx, cy), rng.randint(18, 30), 1, -1)
+        mp &= avail
+        if int(mp.sum()) < min_pos_px:
+            mp = avail.copy()
+
+    # 15% realistic slight human brush spill (2-4px outside avail_tone_mask, never overlapping mask_neg)
+    if rng.random() < 0.15:
+        ks = rng.choice([3, 5, 7])
+        mp = cv2.dilate(mp, np.ones((ks, ks), np.uint8)) & (1 - (mask_neg > 0).astype(np.uint8))
+    return mp.astype(np.uint8)
+
+
 def punch_hole_mask(region_mask: np.ndarray, rng: random.Random, hard_mode: bool = False) -> np.ndarray:
-    """Punch a speech-bubble / box / brush / aggressive-large mask_neg inside region_mask."""
+    """Punch realistic manga speech-bubble / corner-trapped / 1-sided / human-brush mask_neg inside region_mask.
+    Distribution calibrated to real manga panel stats (~73% touch 1-2 panel edges, tall vertical bubble AR ~0.53)."""
     h, w = region_mask.shape
     ys, xs = np.where(region_mask > 0)
     if len(ys) < 64:
@@ -468,72 +634,476 @@ def punch_hole_mask(region_mask: np.ndarray, rng: random.Random, hard_mode: bool
     y0, y1, x0, x1 = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
     rh, rw = max(16, y1 - y0), max(16, x1 - x0)
     m = np.zeros((h, w), dtype=np.uint8)
-    weights = [0.15, 0.12, 0.15, 0.13, 0.25, 0.10, 0.10] if hard_mode else [0.22, 0.18, 0.18, 0.16, 0.12, 0.07, 0.07]
-    kind = rng.choices(["box", "ellipse", "polygon", "brush", "aggressive_center", "multi_hole", "edge_touch"], weights=weights)[0]
+    weights = (
+        [0.24, 0.24, 0.18, 0.12, 0.12, 0.10]
+        if hard_mode
+        else [0.20, 0.22, 0.20, 0.16, 0.10, 0.12]
+    )
+    kind = rng.choices(
+        ["corner_trapped", "edge_touch", "human_brush", "tall_bubble", "aggressive_large", "multi_hole"],
+        weights=weights,
+    )[0]
 
-    if kind == "box":
-        bh = int(rh * rng.uniform(0.25, 0.70))
-        bw = int(rw * rng.uniform(0.20, 0.65))
-        by = rng.randint(y0, max(y0, y1 - bh))
-        bx = rng.randint(x0, max(x0, x1 - bw))
-        m[by : by + bh, bx : bx + bw] = 1
-    elif kind == "ellipse":
+    if kind == "corner_trapped":
+        # Corner-trapped tall/oval/brush hole touching 2 edges (30.3% of real manga text boxes!)
+        corner = rng.choices(["tr", "tl", "br", "bl"], weights=[0.36, 0.34, 0.16, 0.14])[0]
+        bh = max(24, int(rh * rng.uniform(0.32, 0.78)))
+        bw = max(20, int(rw * rng.uniform(0.24, 0.58)))
+        cy = y0 + bh // 2 if "t" in corner else y1 - bh // 2
+        cx = x1 - bw // 2 if "r" in corner else x0 + bw // 2
+        shape_r = rng.random()
+        if shape_r < 0.45:
+            # Tall rounded / multi-lobe speech bubble or SFX cloud hugging corner
+            cv2.ellipse(m, (cx, cy), (bw // 2, bh // 2), rng.randint(-12, 12), 0, 360, 1, -1)
+            if rng.random() < 0.55:
+                cy2 = max(y0, min(y1, cy + rng.randint(-bh // 3, bh // 3)))
+                cx2 = max(x0, min(x1, cx + rng.randint(-bw // 4, bw // 4)))
+                cv2.ellipse(m, (cx2, cy2), (max(12, int(bw * 0.38)), max(12, int(bh * 0.38))), 0, 0, 360, 1, -1)
+            # Fill right into the corner so it truly touches both edges
+            if "t" in corner:
+                m[y0 : min(y1 + 1, cy), max(x0, cx - bw // 2) : min(x1 + 1, cx + bw // 2)] = 1
+            else:
+                m[max(y0, cy) : y1 + 1, max(x0, cx - bw // 2) : min(x1 + 1, cx + bw // 2)] = 1
+            if "r" in corner:
+                m[max(y0, cy - bh // 2) : min(y1 + 1, cy + bh // 2), max(x0, cx) : x1 + 1] = 1
+            else:
+                m[max(y0, cy - bh // 2) : min(y1 + 1, cy + bh // 2), x0 : min(x1 + 1, cx)] = 1
+        else:
+            by0 = y0 if "t" in corner else max(y0, y1 - bh)
+            bx0 = max(x0, x1 - bw) if "r" in corner else x0
+            m[by0 : min(h, by0 + bh), bx0 : min(w, bx0 + bw)] = 1
+            # Slight organic roundedness
+            if rng.random() < 0.6:
+                m = (cv2.GaussianBlur(m.astype(np.float32), (17, 17), 0) > 0.42).astype(np.uint8)
+    elif kind == "edge_touch":
+        # 1-edge touching bubble / strip (40.9% of real manga text boxes — top/right/left heavy!)
+        side = rng.choices(["top", "right", "left", "bottom"], weights=[0.40, 0.27, 0.22, 0.11])[0]
+        bh = max(24, int(rh * rng.uniform(0.30, 0.72)))
+        bw = max(20, int(rw * rng.uniform(0.22, 0.56)))
+        use_oval = rng.random() < 0.55
+        if side == "top":
+            bx = rng.randint(x0, max(x0, x1 - bw))
+            if use_oval:
+                cv2.ellipse(m, (bx + bw // 2, y0 + bh // 3), (bw // 2, max(16, int(bh * 0.67))), 0, 0, 360, 1, -1)
+            else:
+                m[y0 : min(h, y0 + bh), bx : min(w, bx + bw)] = 1
+        elif side == "bottom":
+            bx = rng.randint(x0, max(x0, x1 - bw))
+            if use_oval:
+                cv2.ellipse(m, (bx + bw // 2, y1 - bh // 3), (bw // 2, max(16, int(bh * 0.67))), 0, 0, 360, 1, -1)
+            else:
+                m[max(y0, y1 - bh) : y1 + 1, bx : min(w, bx + bw)] = 1
+        elif side == "left":
+            by = rng.randint(y0, max(y0, y1 - bh))
+            if use_oval:
+                cv2.ellipse(m, (x0 + bw // 3, by + bh // 2), (max(16, int(bw * 0.67)), bh // 2), 0, 0, 360, 1, -1)
+            else:
+                m[by : min(h, by + bh), x0 : min(w, x0 + bw)] = 1
+        else:
+            by = rng.randint(y0, max(y0, y1 - bh))
+            if use_oval:
+                cv2.ellipse(m, (x1 - bw // 3, by + bh // 2), (max(16, int(bw * 0.67)), bh // 2), 0, 0, 360, 1, -1)
+            else:
+                m[by : min(h, by + bh), max(x0, x1 - bw) : x1 + 1] = 1
+    elif kind == "human_brush":
+        # Freeform curved human brush mask or organic wobbled blob
+        if rng.random() < 0.65:
+            tgt = rng.uniform(0.14, 0.44)
+            m = _human_brush_mask(
+                h, w, rng, target_cov=tgt, max_cov=min(0.65, tgt + 0.16),
+                seed_mask=region_mask, min_w=18, max_w=max(28, min(rh, rw) // 3), max_strokes=rng.randint(2, 8),
+            )
+        else:
+            m = _organic_blob_mask(h, w, rng, ratio=rng.uniform(0.18, 0.46))
+    elif kind == "tall_bubble":
+        # Classic vertical manga speech bubble (median W/H ~ 0.53) or polygon
         cy = rng.randint(y0 + rh // 5, max(y0 + rh // 5, y1 - rh // 5))
         cx = rng.randint(x0 + rw // 5, max(x0 + rw // 5, x1 - rw // 5))
-        ry, rx = max(10, int(rh * rng.uniform(0.15, 0.40))), max(10, int(rw * rng.uniform(0.15, 0.40)))
-        cv2.ellipse(m, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
-    elif kind == "polygon":
-        cy = rng.randint(y0 + rh // 4, max(y0 + rh // 4, y1 - rh // 4))
-        cx = rng.randint(x0 + rw // 4, max(x0 + rw // 4, x1 - rw // 4))
-        n_v = rng.randint(4, 7)
-        angles = sorted([rng.uniform(0, 2 * math.pi) for _ in range(n_v)])
-        pts = np.array([
-            [int(cx + math.cos(a) * rw * rng.uniform(0.15, 0.42)), int(cy + math.sin(a) * rh * rng.uniform(0.15, 0.42))]
-            for a in angles
-        ], dtype=np.int32)
-        cv2.fillPoly(m, [pts], 1)
-    elif kind == "brush":
-        pts = [(rng.randint(x0, x1), rng.randint(y0, y1)) for _ in range(rng.randint(3, 6))]
-        for i in range(len(pts) - 1):
-            cv2.line(m, pts[i], pts[i + 1], 1, rng.randint(24, max(28, min(rh, rw) // 3)))
+        ry = max(14, int(rh * rng.uniform(0.22, 0.46)))
+        rx = max(10, int(ry * rng.uniform(0.32, 0.85)))
+        rx = min(rx, max(12, rw // 2))
+        cv2.ellipse(m, (cx, cy), (rx, ry), rng.randint(-15, 15), 0, 360, 1, -1)
     elif kind == "multi_hole":
-        # 2-3 scattered bubbles/SFX holes in the same crop
+        # 2-3 separate bubbles / brush strokes in the same region
         for _ in range(rng.randint(2, 3)):
-            cy = rng.randint(y0 + rh // 6, max(y0 + rh // 6, y1 - rh // 6))
-            cx = rng.randint(x0 + rw // 6, max(x0 + rw // 6, x1 - rw // 6))
-            ry, rx = max(10, int(rh * rng.uniform(0.10, 0.24))), max(10, int(rw * rng.uniform(0.10, 0.24)))
+            cy = rng.randint(y0 + rh // 7, max(y0 + rh // 7, y1 - rh // 7))
+            cx = rng.randint(x0 + rw // 7, max(x0 + rw // 7, x1 - rw // 7))
+            ry = max(12, int(rh * rng.uniform(0.12, 0.28)))
+            rx = max(10, int(rw * rng.uniform(0.10, 0.25)))
             cv2.ellipse(m, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
-    elif kind == "edge_touch":
-        # Speech bubble touching 1-2 sides of the crop border!
-        side = rng.choice(["top", "bottom", "left", "right"])
-        bh, bw = int(rh * rng.uniform(0.30, 0.65)), int(rw * rng.uniform(0.30, 0.65))
-        if side == "top":
-            bx = rng.randint(x0, max(x0, x1 - bw)); m[y0 : y0 + bh, bx : bx + bw] = 1
-        elif side == "bottom":
-            bx = rng.randint(x0, max(x0, x1 - bw)); m[max(y0, y1 - bh) : y1 + 1, bx : bx + bw] = 1
-        elif side == "left":
-            by = rng.randint(y0, max(y0, y1 - bh)); m[by : by + bh, x0 : x0 + bw] = 1
-        else:
-            by = rng.randint(y0, max(y0, y1 - bh)); m[by : by + bh, max(x0, x1 - bw) : x1 + 1] = 1
     else:
-        # Aggressive hole leaving only a thin border/seam of screentone!
-        pad_y = max(12, int(rh * rng.uniform(0.08, 0.16)))
-        pad_x = max(12, int(rw * rng.uniform(0.08, 0.16)))
-        m[y0 + pad_y : max(y0 + pad_y + 16, y1 - pad_y), x0 + pad_x : max(x0 + pad_x + 16, x1 - pad_x)] = 1
+        # Aggressive large hole (thin border OR huge 1-sided half-panel wipe)
+        if rng.random() < 0.50:
+            pad_y = max(10, int(rh * rng.uniform(0.08, 0.16)))
+            pad_x = max(10, int(rw * rng.uniform(0.08, 0.16)))
+            m[y0 + pad_y : max(y0 + pad_y + 16, y1 - pad_y), x0 + pad_x : max(x0 + pad_x + 16, x1 - pad_x)] = 1
+        else:
+            # 1-sided 45%-65% sweep from one edge
+            side = rng.choice(["left", "right", "top", "bottom"])
+            frac = rng.uniform(0.42, 0.62)
+            if side == "right":
+                m[y0 : y1 + 1, x0 + int(rw * (1.0 - frac)) : x1 + 1] = 1
+            elif side == "left":
+                m[y0 : y1 + 1, x0 : x0 + int(rw * frac)] = 1
+            elif side == "top":
+                m[y0 : y0 + int(rh * frac), x0 : x1 + 1] = 1
+            else:
+                m[y0 + int(rh * (1.0 - frac)) : y1 + 1, x0 : x1 + 1] = 1
 
-    # Constrain strictly to interior of region_mask (skip erosion for edge_touch so edge holes stay on border!)
-    if kind == "edge_touch":
+    # Allow holes right up against borders/characters/rims (75% ZERO moat; 25% light 5x5 interior erosion)
+    if kind in ("corner_trapped", "edge_touch", "aggressive_large") or rng.random() < 0.70:
         interior = region_mask
     else:
-        interior = cv2.erode(region_mask, np.ones((9, 9), np.uint8))
+        interior = cv2.erode(region_mask, np.ones((5, 5), np.uint8))
         if interior.sum() < 256:
             interior = region_mask
     out = (m & (interior > 0)).astype(np.uint8)
-    if out.sum() < 128:
-        cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
-        out[max(0, cy - 24) : min(h, cy + 24), max(0, cx - 24) : min(w, cx + 24)] = 1
+    # Cap hole at <= 72% of region_mask (and leave >= 1000 px visible when possible) so donor tone stays observable!
+    reg_area = max(1, int(region_mask.sum()))
+    max_hole = max(128, min(int(reg_area * 0.72), reg_area - 1000) if reg_area > 2200 else int(reg_area * 0.72))
+    if int(out.sum()) > max_hole:
+        # Shrink from one side so at least ~28% of tone remains visible
+        if rw >= rh:
+            cut = x0 + int(rw * 0.36)
+            out[:, :cut] = 0
+        else:
+            cut = y0 + int(rh * 0.36)
+            out[:cut, :] = 0
+        if int(out.sum()) > max_hole:
+            er = (cv2.erode(out, np.ones((15, 15), np.uint8)) > 0).astype(np.uint8)
+            if int(er.sum()) >= 128:
+                out = er
+    if int(out.sum()) < 128:
+        ys_r, xs_r = np.where(region_mask > 0)
+        if len(ys_r) > 0:
+            k = rng.randint(0, len(ys_r) - 1)
+            cy, cx = int(ys_r[k]), int(xs_r[k])
+        else:
+            cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
+        out[max(0, cy - 22) : min(h, cy + 22), max(0, cx - 22) : min(w, cx + 22)] = 1
         out &= (region_mask > 0).astype(np.uint8)
     return out
+
+
+# --- Realistic Manga Clutter / Scene Composition Helpers (all update target + gt_dens + tone_mask) ---
+def _draw_panel_frame_and_gutters(
+    target: np.ndarray,
+    gt_dens: np.ndarray,
+    tone_mask: np.ndarray,
+    s_gen: SyntheticScreentoneField,
+    rng: random.Random,
+) -> None:
+    """Add manga black panel frame + white outer page gutters + optional peeking adjacent panels."""
+    cs = target.shape[0]
+    bw = rng.randint(2, 6)
+    # Decide which sides have panel borders (1-4 sides; bleed panels lack 1-2 sides)
+    sides = [s for s in ("top", "bottom", "left", "right") if rng.random() < 0.65]
+    if not sides:
+        sides = [rng.choice(["top", "right", "left", "bottom"])]
+
+    gutters = {s: (rng.randint(8, 34) if s in sides else 0) for s in ("top", "bottom", "left", "right")}
+    t, b, l, r = gutters["top"], gutters["bottom"], gutters["left"], gutters["right"]
+    # Keep inner panel at least 150x150
+    if cs - t - b < 150:
+        b = 0
+    if cs - l - r < 150:
+        r = 0
+
+    # Optional slanted/trapezoidal edge on 1 side (20%)
+    inner = np.ones((cs, cs), dtype=np.uint8)
+    if t > 0:
+        inner[:t, :] = 0
+    if b > 0:
+        inner[cs - b :, :] = 0
+    if l > 0:
+        inner[:, :l] = 0
+    if r > 0:
+        inner[:, cs - r :] = 0
+    if rng.random() < 0.20:
+        tilt = rng.randint(10, 32)
+        side_t = rng.choice(["left", "right", "top"])
+        pts = np.array([[l, t], [cs - r, t], [cs - r, cs - b], [l, cs - b]], dtype=np.int32)
+        if side_t == "left":
+            pts[0, 0] += tilt
+        elif side_t == "right":
+            pts[1, 0] -= tilt
+        else:
+            pts[0, 1] += tilt
+        inner[:] = 0
+        cv2.fillPoly(inner, [pts], 1)
+
+    outer = (inner == 0)
+    target[outer] = 255.0
+    gt_dens[outer] = 255.0
+    tone_mask[outer] = 0
+
+    # Peeking neighboring panel across the white gutter (55% of framed panels!)
+    if rng.random() < 0.55:
+        gap = rng.randint(6, 14)
+        peeking = cv2.erode(outer.astype(np.uint8), np.ones((gap * 2 + 1, gap * 2 + 1), np.uint8)) > 0
+        if int(peeking.sum()) > 120:
+            p_roll = rng.random()
+            if p_roll < 0.55:
+                other, other_d = s_gen.sample_field_with_density(cs, cs, rng)
+            elif p_roll < 0.80:
+                other = np.zeros((cs, cs), dtype=np.float32)
+                other_d = np.zeros((cs, cs), dtype=np.float32)
+            else:
+                other = np.full((cs, cs), 235.0, dtype=np.float32)
+                other_d = np.full((cs, cs), 235.0, dtype=np.float32)
+            target[peeking] = other[peeking]
+            gt_dens[peeking] = other_d[peeking]
+            # Draw black frame around peeking panel
+            cnts_p, _ = cv2.findContours(peeking.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(target, cnts_p, -1, 0.0, max(2, bw - 1))
+            cv2.drawContours(gt_dens, cnts_p, -1, 0.0, max(2, bw - 1))
+
+    # Crisp black panel frame along inner boundary
+    cnts, _ = cv2.findContours(inner, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    border_m = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.drawContours(border_m, cnts, -1, 1, bw)
+    # Only draw borders on sides that actually have gutters
+    border_m &= (cv2.dilate(outer.astype(np.uint8), np.ones((bw * 2 + 1, bw * 2 + 1), np.uint8)) > 0).astype(np.uint8)
+    target[border_m > 0] = 0.0
+    gt_dens[border_m > 0] = 0.0
+    tone_mask[border_m > 0] = 0
+
+
+def _draw_character_with_white_rim(
+    target: np.ndarray,
+    gt_dens: np.ndarray,
+    tone_mask: np.ndarray,
+    s_gen: SyntheticScreentoneField,
+    rng: random.Random,
+) -> None:
+    """Draw foreground manga character / spiky hair / silhouette with optional bright white rim/halo."""
+    cs = target.shape[0]
+    shape_m = np.zeros((cs, cs), dtype=np.uint8)
+    kind = rng.choice(["spiky_hair", "head_shoulder", "side_silhouette", "jagged_burst"])
+    if kind == "spiky_hair":
+        # Spiky hair silhouette entering from bottom or side (just like real manga close-ups!)
+        edge = rng.choices(["bottom", "left", "right", "top"], weights=[0.55, 0.18, 0.18, 0.09])[0]
+        n_spikes = rng.randint(6, 13)
+        if edge == "bottom":
+            x_start, x_end = rng.randint(0, cs // 3), rng.randint(cs // 2, cs)
+            base_y = rng.randint(int(cs * 0.52), int(cs * 0.80))
+            pts = [[x_start, cs]]
+            for k in range(n_spikes):
+                t_f = k / max(1, n_spikes - 1)
+                px = int(x_start + (x_end - x_start) * t_f)
+                py = base_y + (rng.randint(-38, -8) if k % 2 == 1 else rng.randint(2, 22))
+                pts.append([px, max(16, min(cs - 4, py))])
+            pts.append([x_end, cs])
+        elif edge == "left":
+            y_start, y_end = rng.randint(0, cs // 3), rng.randint(cs // 2, cs)
+            base_x = rng.randint(int(cs * 0.22), int(cs * 0.48))
+            pts = [[0, y_start]]
+            for k in range(n_spikes):
+                t_f = k / max(1, n_spikes - 1)
+                py = int(y_start + (y_end - y_start) * t_f)
+                px = base_x + (rng.randint(8, 36) if k % 2 == 1 else rng.randint(-18, -2))
+                pts.append([max(4, min(cs - 16, px)), py])
+            pts.append([0, y_end])
+        elif edge == "right":
+            y_start, y_end = rng.randint(0, cs // 3), rng.randint(cs // 2, cs)
+            base_x = rng.randint(int(cs * 0.52), int(cs * 0.78))
+            pts = [[cs, y_start]]
+            for k in range(n_spikes):
+                t_f = k / max(1, n_spikes - 1)
+                py = int(y_start + (y_end - y_start) * t_f)
+                px = base_x + (rng.randint(-36, -8) if k % 2 == 1 else rng.randint(2, 18))
+                pts.append([max(16, min(cs - 4, px)), py])
+            pts.append([cs, y_end])
+        else:
+            x_start, x_end = rng.randint(0, cs // 3), rng.randint(cs // 2, cs)
+            base_y = rng.randint(int(cs * 0.20), int(cs * 0.42))
+            pts = [[x_start, 0]]
+            for k in range(n_spikes):
+                t_f = k / max(1, n_spikes - 1)
+                px = int(x_start + (x_end - x_start) * t_f)
+                py = base_y + (rng.randint(8, 32) if k % 2 == 1 else rng.randint(-16, -2))
+                pts.append([px, max(4, min(cs - 16, py))])
+            pts.append([x_end, 0])
+        cv2.fillPoly(shape_m, [np.array(pts, dtype=np.int32)], 1)
+    elif kind == "head_shoulder":
+        cx = rng.randint(cs // 5, 4 * cs // 5)
+        cy = rng.randint(int(cs * 0.45), int(cs * 0.78))
+        r_head = rng.randint(26, 54)
+        cv2.ellipse(shape_m, (cx, cy), (r_head, int(r_head * rng.uniform(1.0, 1.3))), rng.randint(-15, 15), 0, 360, 1, -1)
+        cv2.ellipse(shape_m, (cx, min(cs - 1, cy + r_head + 18)), (int(r_head * 1.9), int(r_head * 1.1)), 0, 0, 360, 1, -1)
+    elif kind == "side_silhouette":
+        n_v = rng.randint(5, 9)
+        cx, cy = rng.randint(0, cs - 1), rng.randint(0, cs - 1)
+        angs = sorted([rng.uniform(0.0, 2.0 * math.pi) for _ in range(n_v)])
+        pts = np.array(
+            [[int(cx + math.cos(a) * rng.randint(24, cs // 2)), int(cy + math.sin(a) * rng.randint(24, cs // 2))] for a in angs],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(shape_m, [pts], 1)
+    else:
+        cx, cy = rng.randint(cs // 4, 3 * cs // 4), rng.randint(cs // 4, 3 * cs // 4)
+        n_v = rng.randint(10, 18)
+        pts = []
+        for k in range(n_v):
+            a = 2.0 * math.pi * k / n_v
+            rad = rng.randint(36, 72) if k % 2 == 0 else rng.randint(14, 34)
+            pts.append([int(cx + math.cos(a) * rad), int(cy + math.sin(a) * rad)])
+        cv2.fillPoly(shape_m, [np.array(pts, dtype=np.int32)], 1)
+
+    # Don't wipe out more than 55% of remaining tone_mask!
+    rem = int((tone_mask & (1 - shape_m)).sum())
+    if rem < int(cs * cs * 0.22):
+        return
+
+    # 65% thick bright white rim/halo outline around foreground silhouette!
+    rim_w = rng.randint(3, 10) if rng.random() < 0.65 else 0
+    if rim_w > 0:
+        dil = cv2.dilate(shape_m, np.ones((rim_w * 2 + 1, rim_w * 2 + 1), np.uint8))
+        rim = (dil > 0) & (shape_m == 0)
+        target[rim] = 255.0
+        gt_dens[rim] = 255.0
+        tone_mask[rim] = 0
+
+    fill_roll = rng.random()
+    fg = shape_m > 0
+    if fill_roll < 0.45:
+        # Solid black manga hair / dark shadow silhouette (with optional small white face cutout!)
+        target[fg] = 0.0
+        gt_dens[fg] = 0.0
+        if kind == "spiky_hair" and rng.random() < 0.55:
+            er = cv2.erode(shape_m, np.ones((15, 15), np.uint8))
+            ys_e, xs_e = np.where(er > 0)
+            if len(ys_e) > 50:
+                face_m = np.zeros((cs, cs), dtype=np.uint8)
+                cv2.ellipse(face_m, (int(xs_e.mean()), int(ys_e.max())), (rng.randint(18, 42), rng.randint(16, 36)), 0, 0, 360, 1, -1)
+                face_m &= er
+                target[face_m > 0] = 255.0
+                gt_dens[face_m > 0] = 255.0
+    elif fill_roll < 0.80:
+        # White character/face/clothes with crisp black ink outline + internal detail lines
+        target[fg] = 255.0
+        gt_dens[fg] = 255.0
+        cnts, _ = cv2.findContours(shape_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(target, cnts, -1, 0.0, rng.randint(2, 4))
+        cv2.drawContours(gt_dens, cnts, -1, 0.0, rng.randint(2, 4))
+        if rng.random() < 0.6:
+            lines_fg = draw_random_ink_lines(cs, cs, rng).astype(np.float32)
+            target[fg] = np.minimum(target[fg], lines_fg[fg])
+    else:
+        # Foreground wearing a 2nd competing screentone + black outline!
+        ft, fd = s_gen.sample_field_with_density(cs, cs, rng)
+        target[fg] = ft[fg]
+        gt_dens[fg] = fd[fg]
+        cnts, _ = cv2.findContours(shape_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(target, cnts, -1, 0.0, rng.randint(2, 4))
+        cv2.drawContours(gt_dens, cnts, -1, 0.0, rng.randint(2, 4))
+    tone_mask[fg] = 0
+
+
+def _draw_untouched_speech_bubbles(
+    target: np.ndarray,
+    gt_dens: np.ndarray,
+    tone_mask: np.ndarray,
+    rng: random.Random,
+) -> None:
+    """Draw 1-2 untouched manga speech bubbles with fake vertical text strokes outside the target hole."""
+    cs = target.shape[0]
+    for _ in range(rng.randint(1, 2)):
+        bm = np.zeros((cs, cs), dtype=np.uint8)
+        ry = rng.randint(22, 56)
+        rx = max(14, int(ry * rng.uniform(0.35, 0.80)))
+        cy = rng.randint(ry // 2, cs - ry // 2)
+        cx = rng.randint(rx // 2, cs - rx // 2)
+        if rng.random() < 0.72:
+            cv2.ellipse(bm, (cx, cy), (rx, ry), rng.randint(-8, 8), 0, 360, 1, -1)
+        else:
+            cv2.rectangle(bm, (max(0, cx - rx), max(0, cy - ry)), (min(cs - 1, cx + rx), min(cs - 1, cy + ry)), 1, -1)
+        if int((tone_mask & (1 - bm)).sum()) < int(cs * cs * 0.25):
+            continue
+        b_bool = bm > 0
+        target[b_bool] = 255.0
+        gt_dens[b_bool] = 255.0
+        cnts, _ = cv2.findContours(bm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if rng.random() < 0.82:
+            cv2.drawContours(target, cnts, -1, 0.0, rng.randint(2, 3))
+            cv2.drawContours(gt_dens, cnts, -1, 0.0, rng.randint(2, 3))
+        # Fake vertical manga text strokes inside the untouched bubble!
+        n_cols = max(1, min(4, rx // 9))
+        for ci in range(n_cols):
+            tx = cx - (n_cols - 1) * 5 + ci * 10 + rng.randint(-2, 2)
+            ty0 = max(4, cy - int(ry * 0.65))
+            ty1 = min(cs - 4, cy + int(ry * 0.65))
+            y_cur = ty0
+            while y_cur < ty1 - 6:
+                if bm[min(cs - 1, y_cur), max(0, min(cs - 1, tx))] > 0:
+                    cv2.line(target, (tx - rng.randint(1, 3), y_cur), (tx + rng.randint(1, 3), y_cur + rng.randint(2, 5)), 0.0, rng.randint(1, 2))
+                y_cur += rng.randint(5, 9)
+        tone_mask[b_bool] = 0
+
+
+def _draw_manga_effects(
+    target: np.ndarray,
+    gt_dens: np.ndarray,
+    tone_mask: np.ndarray,
+    rng: random.Random,
+) -> None:
+    """Add real manga visual effects outside hole: radial speedlines, parallel hatching, or soft white light flare."""
+    cs = target.shape[0]
+    eff = rng.choice(["speedlines", "parallel_hatch", "white_flare"])
+    if eff == "white_flare":
+        # Soft white spotlight / airbrush fade-out (common in dramatic/shoujo panels!)
+        yy, xx = np.mgrid[0:cs, 0:cs].astype(np.float32)
+        cx, cy = rng.uniform(0, cs), rng.uniform(0, cs)
+        rad = rng.uniform(cs * 0.18, cs * 0.45)
+        alpha = np.exp(-(((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * rad * rad))) * rng.uniform(0.45, 0.92)
+        target[:] = target * (1.0 - alpha) + 255.0 * alpha
+        gt_dens[:] = gt_dens * (1.0 - alpha) + 255.0 * alpha
+    elif eff == "speedlines":
+        # Converging radial focus lines (drawn in black or white near edges)
+        cx, cy = rng.uniform(cs * 0.15, cs * 0.85), rng.uniform(cs * 0.15, cs * 0.85)
+        col = 0.0 if rng.random() < 0.70 else 255.0
+        n_rays = rng.randint(14, 34)
+        em = np.zeros((cs, cs), dtype=np.uint8)
+        for _ in range(n_rays):
+            a = rng.uniform(0.0, 2.0 * math.pi)
+            r0 = rng.uniform(cs * 0.30, cs * 0.65)
+            r1 = cs * 1.4
+            p0 = (int(cx + math.cos(a) * r0), int(cy + math.sin(a) * r0))
+            p1 = (int(cx + math.cos(a) * r1), int(cy + math.sin(a) * r1))
+            cv2.line(em, p0, p1, 1, rng.randint(1, 3), lineType=cv2.LINE_AA)
+        target[em > 0] = col
+        gt_dens[em > 0] = col
+    else:
+        # Parallel motion streaks / hatching band on one side of the panel
+        ang = rng.uniform(0.0, math.pi)
+        col = 0.0 if rng.random() < 0.65 else 255.0
+        em = np.zeros((cs, cs), dtype=np.uint8)
+        for _ in range(rng.randint(10, 24)):
+            ox, oy = rng.uniform(0, cs), rng.uniform(0, cs)
+            L = rng.uniform(cs * 0.25, cs * 0.85)
+            p0 = (int(ox - math.cos(ang) * L * 0.5), int(oy - math.sin(ang) * L * 0.5))
+            p1 = (int(ox + math.cos(ang) * L * 0.5), int(oy + math.sin(ang) * L * 0.5))
+            cv2.line(em, p0, p1, 1, rng.randint(1, 2), lineType=cv2.LINE_AA)
+        target[em > 0] = col
+        gt_dens[em > 0] = col
+
+
+def _apply_scan_realism(img: np.ndarray, rng: random.Random) -> np.ndarray:
+    """Subtle print/scan realism: off-white paper, slightly lifted black ink, mild print softness/JPEG."""
+    out = img.copy()
+    if rng.random() < 0.50:
+        lo = rng.uniform(0.0, 20.0)
+        hi = rng.uniform(245.0, 255.0)
+        out = lo + (out / 255.0) * (hi - lo)
+    if rng.random() < 0.45:
+        out = cv2.GaussianBlur(out.astype(np.float32), (3, 3), rng.uniform(0.30, 0.65))
+    elif rng.random() < 0.45:
+        ok, enc = cv2.imencode(".jpg", np.clip(out, 0, 255).round().astype(np.uint8), [int(cv2.IMWRITE_JPEG_QUALITY), rng.randint(78, 95)])
+        if ok:
+            dec = cv2.imdecode(enc, cv2.IMREAD_GRAYSCALE)
+            if dec is not None:
+                out = dec.astype(np.float32)
+    return np.clip(out, 0.0, 255.0)
 
 
 class MixedScreentoneExtenderDataset(Dataset):
@@ -541,6 +1111,7 @@ class MixedScreentoneExtenderDataset(Dataset):
         self,
         real_cache_dir: Path | None,
         csp_path: Path | None,
+        asset_bank_dir: Path | None = None,
         crop_size: int = 256,
         real_prob: float = 0.40,
         length: int = 100_000,
@@ -550,8 +1121,10 @@ class MixedScreentoneExtenderDataset(Dataset):
         self.real_prob = real_prob
         self.length = length
         self.csp_path = csp_path
+        self.asset_bank_dir = asset_bank_dir if (asset_bank_dir and (asset_bank_dir / "stats_model.json").exists()) else None
         self.hard_mode = hard_mode
         self._synth: SyntheticScreentoneField | None = None
+        self._composer = None
         self.real_stems: list[Path] = []
         if real_cache_dir and real_cache_dir.exists():
             for p in sorted(real_cache_dir.glob("*_orig.png")):
@@ -564,22 +1137,75 @@ class MixedScreentoneExtenderDataset(Dataset):
             self._synth = SyntheticScreentoneField(self.csp_path, hard_mode=self.hard_mode)
         return self._synth
 
+    def _get_composer(self):
+        if self._composer is None and self.asset_bank_dir is not None:
+            from manga_scene_composer import StatisticalMangaSceneComposer
+            self._composer = StatisticalMangaSceneComposer(self.asset_bank_dir)
+        return self._composer
+
     def __len__(self) -> int:
         return self.length
 
     def _sample_synthetic(self, rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, str]:
         cs = self.crop_size
         s_gen = self._get_synth()
+        composer = self._get_composer()
+        mode_roll = rng.random()
+
+        # --- ON-THE-FLY STATISTICAL & PARAMETRIC MODES (zero fixed sprites; uses stats_model.json + layout_bank.npz) ---
+        if composer is not None and mode_roll < 0.68:
+            if mode_roll < 0.40:
+                img_in, mask_neg, mask_pos, target, gt_dens, tag = composer.compose_style_panel(
+                    cs, s_gen, rng, self.hard_mode,
+                    punch_hole_fn=punch_hole_mask,
+                    sample_pos_fn=sample_human_pos_mask,
+                    frame_fn=_draw_panel_frame_and_gutters,
+                    draw_lines_fn=draw_random_ink_lines,
+                    scan_fn=_apply_scan_realism,
+                )
+            else:
+                img_in, mask_neg, mask_pos, target, gt_dens, tag = composer.compose_dynamic_multipanel(
+                    cs, s_gen, rng, self.hard_mode,
+                    punch_hole_fn=punch_hole_mask,
+                    sample_pos_fn=sample_human_pos_mask,
+                    draw_lines_fn=draw_random_ink_lines,
+                    scan_fn=_apply_scan_realism,
+                )
+            return img_in, mask_neg, mask_pos, target, gt_dens, 1.0, tag
+
         tone_a, dens_a = s_gen.sample_field_with_density(cs, cs, rng)
         target = tone_a.copy()
         gt_dens = dens_a.copy()
-        region = np.ones((cs, cs), dtype=np.uint8)
+        tone_a_mask = np.ones((cs, cs), dtype=np.uint8)
 
-        mode_roll = rng.random()
-        # --- MODE 1 (45%): Complex 2-Tone / 3-Tone scenes (diagonal/curved/Voronoi/island) with mask_pos selecting Tone A ---
-        if mode_roll < 0.45:
+        # If bank is loaded, remaining 35% splits into 23% Multi-Tone Conflict + 12% Pure Tone Stress
+        if composer is not None:
+            mode_roll = 0.50 if mode_roll < 0.88 else 0.92
+        # --- MODE 1 (35% fallback): Procedural Cluttered Manga Panel ---
+        if mode_roll < 0.35:
+            # 1a. Panel frame + white outer gutters + peeking adjacent panel (70%)
+            if rng.random() < 0.70:
+                _draw_panel_frame_and_gutters(target, gt_dens, tone_a_mask, s_gen, rng)
+            # 1b. Foreground character / spiky hair with white rim outline (75%, 1-2 objects!)
+            if rng.random() < 0.75:
+                for _ in range(rng.randint(1, 2)):
+                    _draw_character_with_white_rim(target, gt_dens, tone_a_mask, s_gen, rng)
+            # 1c. Untouched speech bubble(s) elsewhere in the panel (45%)
+            if rng.random() < 0.45:
+                _draw_untouched_speech_bubbles(target, gt_dens, tone_a_mask, rng)
+            # 1d. Manga effects (speedlines / hatching / soft white light flare) (35%)
+            if rng.random() < 0.35:
+                _draw_manga_effects(target, gt_dens, tone_a_mask, rng)
+
+            # Punch hole DIRECTLY inside remaining tone_a_mask (0px moat -> hugs borders, white rims, hair!)
+            mask_neg = punch_hole_mask(tone_a_mask, rng, hard_mode=self.hard_mode)
+            mask_pos = sample_human_pos_mask(tone_a_mask, mask_neg, rng, force_active=False, allow_zero_prob=0.40)
+            tag = "v2_panel_1m" if mask_pos.sum() == 0 else "v2_panel_2m"
+
+        # --- MODE 2 (30%): Hard Multi-Tone Conflict Scene (with realistic human brush-dab mask_pos!) ---
+        elif mode_roll < 0.65:
             tone_b, dens_b = s_gen.sample_field_with_density(cs, cs, rng)
-            if rng.random() < 0.40:
+            if rng.random() < 0.45:
                 tone_c, dens_c = s_gen.sample_field_with_density(cs, cs, rng)
             else:
                 tone_c = np.full((cs, cs), 255.0, dtype=np.float32)
@@ -587,162 +1213,190 @@ class MixedScreentoneExtenderDataset(Dataset):
             yy, xx = np.mgrid[0:cs, 0:cs].astype(np.float32)
             sub = rng.choice(["diag_3zone", "voronoi", "island_in_foreign", "s_curve"])
             mask_neg = np.zeros((cs, cs), dtype=np.uint8)
-            mask_pos = np.zeros((cs, cs), dtype=np.uint8)
+            donor_full = np.zeros((cs, cs), dtype=np.uint8)
 
             if sub == "s_curve":
-                # Curved sinusoidal 2-tone split (hole sits inside Tone A near curved boundary with Tone B)
                 amp = rng.uniform(14.0, 36.0)
                 freq = rng.uniform(0.02, 0.05)
-                ph = rng.uniform(0, 6.28)
+                ph = rng.uniform(0.0, 6.28)
                 if rng.random() < 0.5:
-                    reg_a = xx < (cs * rng.uniform(0.45, 0.62) + amp * np.sin(yy * freq + ph))
+                    reg_a = xx < (cs * rng.uniform(0.45, 0.65) + amp * np.sin(yy * freq + ph))
                 else:
-                    reg_a = yy < (cs * rng.uniform(0.45, 0.62) + amp * np.sin(xx * freq + ph))
+                    reg_a = yy < (cs * rng.uniform(0.45, 0.65) + amp * np.sin(xx * freq + ph))
                 target = np.where(reg_a, tone_a, tone_b)
                 gt_dens = np.where(reg_a, dens_a, dens_b)
                 reg_u8 = reg_a.astype(np.uint8)
+                # Optional panel frame / hair rim clutter on top
+                if rng.random() < 0.45:
+                    _draw_panel_frame_and_gutters(target, gt_dens, reg_u8, s_gen, rng)
+                if rng.random() < 0.45:
+                    _draw_character_with_white_rim(target, gt_dens, reg_u8, s_gen, rng)
                 mask_neg = punch_hole_mask(reg_u8, rng, hard_mode=self.hard_mode)
-                mask_pos = (reg_u8 & (mask_neg == 0)).astype(np.uint8)
+                donor_full = (reg_u8 & (mask_neg == 0)).astype(np.uint8)
             elif sub == "diag_3zone":
-                # Arbitrary rotated 3-zone split: Zone A (donor) | Zone B (hole to fill with A!) | Zone C (foreign tone!)
                 th = rng.uniform(0.0, math.pi)
                 proj = (xx - cs / 2.0) * math.cos(th) + (yy - cs / 2.0) * math.sin(th)
                 c1, c2 = rng.uniform(-cs * 0.25, -cs * 0.08), rng.uniform(cs * 0.08, cs * 0.25)
-                div_w = rng.uniform(3.0, 10.0)
+                div_w = rng.uniform(2.5, 9.0)
                 reg_a = proj < (c1 - div_w)
                 reg_mid = (proj >= (c1 + div_w)) & (proj <= (c2 - div_w))
                 reg_c = proj > (c2 + div_w)
                 div_line = (~reg_a) & (~reg_mid) & (~reg_c)
                 if rng.random() < 0.5:
-                    # Target inside middle hole is Tone A (left), right is foreign Tone B!
                     target = np.where(reg_c, tone_b, tone_a)
                     gt_dens = np.where(reg_c, dens_b, dens_a)
-                    target[div_line] = 0.0 if rng.random() < 0.7 else 255.0
-                    mask_pos[reg_a] = 1
-                    mask_neg[reg_mid] = 1
+                    donor_full[reg_a] = 1
                 else:
-                    # Target inside middle hole is Tone B (right), left is foreign Tone A!
                     target = np.where(reg_a, tone_a, tone_b)
                     gt_dens = np.where(reg_a, dens_a, dens_b)
-                    target[div_line] = 0.0 if rng.random() < 0.7 else 255.0
-                    mask_pos[reg_c] = 1
-                    mask_neg[reg_mid] = 1
+                    donor_full[reg_c] = 1
+                div_col = 0.0 if rng.random() < 0.7 else 255.0
+                target[div_line] = div_col
+                gt_dens[div_line] = div_col
+                mask_neg[reg_mid] = 1
             elif sub == "voronoi":
-                # Random 3-seed polygonal / Voronoi panel partition; pick 1 donor cell + 1 hole cell to copy donor!
                 pts = [(rng.uniform(24, cs - 24), rng.uniform(24, cs - 24)) for _ in range(3)]
                 dists = [((xx - px) ** 2 + (yy - py) ** 2) for px, py in pts]
                 owner = np.argmin(np.stack(dists, axis=0), axis=0)
-                # Cell 0 = Tone A (donor), Cell 1 = Hole (target is Tone A!), Cell 2 = foreign Tone B/C
                 target = np.where(owner == 2, tone_b, tone_a)
                 gt_dens = np.where(owner == 2, dens_b, dens_a)
-                # Draw panel seams between cells
                 edges = cv2.Canny((owner * 80).astype(np.uint8), 30, 100)
                 seams = cv2.dilate(edges, np.ones((5, 5), np.uint8)) > 0
                 target[seams] = 0.0
-                mask_pos[(owner == 0) & (~seams)] = 1
+                gt_dens[seams] = 0.0
+                donor_full[(owner == 0) & (~seams)] = 1
                 mask_neg[(owner == 1) & (~seams)] = 1
             else:
-                # Island hole (ellipse/polygon) sitting INSIDE foreign Tone B, with donor mask_pos in a corner/strip of Tone A!
+                # Island hole sitting inside foreign Tone B, with donor Tone A in a separate region!
                 target = tone_b.copy()
                 gt_dens = dens_b.copy()
-                # Donor region of Tone A on one side/corner
                 dx0, dy0 = rng.randint(0, cs // 3), rng.randint(0, cs // 3)
                 dw, dh = rng.randint(cs // 3, cs // 2), rng.randint(cs // 2, cs - dy0)
                 donor_m = np.zeros((cs, cs), dtype=np.uint8)
                 donor_m[dy0 : dy0 + dh, dx0 : dx0 + dw] = 1
                 target[donor_m > 0] = tone_a[donor_m > 0]
                 gt_dens[donor_m > 0] = dens_a[donor_m > 0]
-                # Draw black border around donor
                 cnts, _ = cv2.findContours(donor_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 cv2.drawContours(target, cnts, -1, 0.0, 2)
-                mask_pos = cv2.erode(donor_m, np.ones((5, 5), np.uint8))
-                # Punch irregular polygon/ellipse hole in the OTHER region (Tone B), target inside hole = Tone A!
-                avail = cv2.erode((1 - donor_m).astype(np.uint8), np.ones((11, 11), np.uint8))
+                cv2.drawContours(gt_dens, cnts, -1, 0.0, 2)
+                donor_full = cv2.erode(donor_m, np.ones((5, 5), np.uint8))
+                avail = cv2.erode((1 - donor_m).astype(np.uint8), np.ones((7, 7), np.uint8))
                 mask_neg = punch_hole_mask(avail, rng, hard_mode=self.hard_mode)
                 target[mask_neg > 0] = tone_a[mask_neg > 0]
                 gt_dens[mask_neg > 0] = dens_a[mask_neg > 0]
-                # Optional 3rd foreign tone corner
-                if rng.random() < 0.4:
+                if rng.random() < 0.45:
                     c_m = np.zeros((cs, cs), dtype=np.uint8)
                     c_m[cs - 64 :, cs - 64 :] = 1
-                    c_m &= ((mask_neg == 0) & (mask_pos == 0)).astype(np.uint8)
+                    c_m &= ((mask_neg == 0) & (donor_full == 0)).astype(np.uint8)
                     target[c_m > 0] = tone_c[c_m > 0]
                     gt_dens[c_m > 0] = dens_c[c_m > 0]
 
-            # Safety check if hole ended up tiny
-            if mask_neg.sum() < 128 or mask_pos.sum() < 128:
-                mask_neg = punch_hole_mask(region, rng, hard_mode=self.hard_mode)
-                mask_pos = 1 - mask_neg
+            if int(mask_neg.sum()) < 128 or int(donor_full.sum()) < 128:
+                mask_neg = punch_hole_mask(np.ones((cs, cs), dtype=np.uint8), rng, hard_mode=self.hard_mode)
+                donor_full = (1 - mask_neg).astype(np.uint8)
                 target = tone_a.copy()
                 gt_dens = dens_a.copy()
-            tag = f"synth_multi_{sub}"
+            # KEY FIX: sample rough partial human brush mask_pos (5%-100%) inside donor_full!
+            mask_pos = sample_human_pos_mask(donor_full, mask_neg, rng, force_active=True)
+            tone_a_mask = (donor_full | mask_neg).astype(np.uint8)
+            tag = f"v2_multi_{sub}"
 
-        # --- MODE 2 (55%): Single-tone adjacent fill (1-mask or 2-mask, irregular holes, optional foreign clutter) ---
-        else:
-            mask_neg = punch_hole_mask(region, rng, hard_mode=self.hard_mode)
-            # 60% blank mask_pos (1-mask UX!), 40% explicit surrounding mask_pos
-            mask_pos = np.zeros((cs, cs), dtype=np.uint8) if rng.random() < 0.60 else (1 - mask_neg)
-            tag = "synth_1mask" if mask_pos.sum() == 0 else "synth_2mask"
+        # --- MODE 3 (20%): Multi-Panel Page Crop (2-3 panels separated by white gutters + black frames) ---
+        elif mode_roll < 0.85:
+            bw = rng.randint(2, 5)
+            gut = rng.randint(8, 20)
+            yy, xx = np.mgrid[0:cs, 0:cs].astype(np.float32)
+            split_kind = rng.choice(["vert", "horiz", "diag", "grid_3"])
+            if split_kind == "vert":
+                cx = rng.randint(int(cs * 0.42), int(cs * 0.65))
+                if rng.random() < 0.5:
+                    p1 = xx < (cx - gut // 2)
+                    p2 = xx > (cx + gut // 2)
+                else:
+                    p1 = xx > (cx + gut // 2)
+                    p2 = xx < (cx - gut // 2)
+                panels_other = [p2]
+            elif split_kind == "horiz":
+                cy = rng.randint(int(cs * 0.42), int(cs * 0.65))
+                if rng.random() < 0.5:
+                    p1 = yy < (cy - gut // 2)
+                    p2 = yy > (cy + gut // 2)
+                else:
+                    p1 = yy > (cy + gut // 2)
+                    p2 = yy < (cy - gut // 2)
+                panels_other = [p2]
+            elif split_kind == "diag":
+                th = rng.uniform(-0.35, 0.35) + rng.choice([0.0, math.pi / 2.0])
+                proj = (xx - cs * rng.uniform(0.42, 0.58)) * math.cos(th) + (yy - cs * rng.uniform(0.42, 0.58)) * math.sin(th)
+                p1 = proj < (-gut * 0.5)
+                p2 = proj > (gut * 0.5)
+                panels_other = [p2]
+            else:
+                cx = rng.randint(int(cs * 0.45), int(cs * 0.62))
+                cy = rng.randint(int(cs * 0.42), int(cs * 0.60))
+                p1 = xx < (cx - gut // 2)
+                p2 = (xx > (cx + gut // 2)) & (yy < (cy - gut // 2))
+                p3 = (xx > (cx + gut // 2)) & (yy > (cy + gut // 2))
+                panels_other = [p2, p3]
 
-            # 35% foreign panel clutter away from mask_neg
+            # Fill white gutters first
+            target[:] = 255.0
+            gt_dens[:] = 255.0
+            target[p1] = tone_a[p1]
+            gt_dens[p1] = dens_a[p1]
+            tone_a_mask = p1.astype(np.uint8)
+
+            # Fill each neighboring panel with distinct foreign tone / white / black!
+            for po in panels_other:
+                r_o = rng.random()
+                if r_o < 0.55:
+                    ot, od = s_gen.sample_field_with_density(cs, cs, rng)
+                elif r_o < 0.80:
+                    ot = np.full((cs, cs), 255.0, dtype=np.float32)
+                    od = np.full((cs, cs), 255.0, dtype=np.float32)
+                else:
+                    ot = np.zeros((cs, cs), dtype=np.float32)
+                    od = np.zeros((cs, cs), dtype=np.float32)
+                target[po] = ot[po]
+                gt_dens[po] = od[po]
+                cnts_o, _ = cv2.findContours(po.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(target, cnts_o, -1, 0.0, bw)
+                cv2.drawContours(gt_dens, cnts_o, -1, 0.0, bw)
+
+            # Optional foreground hair/bubble inside Panel 1
+            if rng.random() < 0.55:
+                _draw_character_with_white_rim(target, gt_dens, tone_a_mask, s_gen, rng)
             if rng.random() < 0.35:
-                ys_n, xs_n = np.where(mask_neg > 0)
-                if len(ys_n) > 0:
-                    y0n, y1n, x0n, x1n = int(ys_n.min()), int(ys_n.max()), int(xs_n.min()), int(xs_n.max())
-                    margin = 20
-                    r_clut = rng.random()
-                    if r_clut < 0.55:
-                        other, other_d = s_gen.sample_field_with_density(cs, cs, rng)
-                    elif r_clut < 0.80:
-                        other = np.full((cs, cs), 255.0, dtype=np.float32)
-                        other_d = np.full((cs, cs), 255.0, dtype=np.float32)
-                    else:
-                        # Solid black manga hair / dark panel clutter outside mask_neg
-                        other = np.zeros((cs, cs), dtype=np.float32)
-                        other_d = np.zeros((cs, cs), dtype=np.float32)
-                    side = rng.choice(["top", "bottom", "left", "right"])
-                    if side == "top" and y0n > margin + 24:
-                        cut = rng.randint(20, y0n - margin)
-                        target[:cut, :] = other[:cut, :]; gt_dens[:cut, :] = other_d[:cut, :]; cv2.line(target, (0, cut), (cs, cut), 0.0, 2); mask_pos[:cut, :] = 0
-                    elif side == "bottom" and (cs - y1n) > margin + 24:
-                        cut = rng.randint(y1n + margin, cs - 20)
-                        target[cut:, :] = other[cut:, :]; gt_dens[cut:, :] = other_d[cut:, :]; cv2.line(target, (0, cut), (cs, cut), 0.0, 2); mask_pos[cut:, :] = 0
-                    elif side == "left" and x0n > margin + 24:
-                        cut = rng.randint(20, x0n - margin)
-                        target[:, :cut] = other[:, :cut]; gt_dens[:, :cut] = other_d[:, :cut]; cv2.line(target, (cut, 0), (cut, cs), 0.0, 2); mask_pos[:, :cut] = 0
-                    elif side == "right" and (cs - x1n) > margin + 24:
-                        cut = rng.randint(x1n + margin, cs - 20)
-                        target[:, cut:] = other[:, cut:]; gt_dens[:, cut:] = other_d[:, cut:]; cv2.line(target, (cut, 0), (cut, cs), 0.0, 2); mask_pos[:, cut:] = 0
+                _draw_untouched_speech_bubbles(target, gt_dens, tone_a_mask, rng)
 
-        # Optional distractor white clouds & solid-black ink/hair shapes ONLY OUTSIDE mask_neg
-        if rng.random() < 0.35:
-            cloud_mask = np.zeros((cs, cs), dtype=np.uint8)
-            for _ in range(rng.randint(1, 3)):
-                cx, cy = rng.randint(0, cs - 1), rng.randint(0, cs - 1)
-                rx, ry = rng.randint(12, 48), rng.randint(8, 24)
-                cv2.ellipse(cloud_mask, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
-            cloud_mask &= (mask_neg == 0).astype(np.uint8)
-            target[cloud_mask > 0] = 255.0
-            gt_dens[cloud_mask > 0] = 255.0
-        if rng.random() < 0.35:
-            ink_mask = np.zeros((cs, cs), dtype=np.uint8)
-            for _ in range(rng.randint(1, 3)):
-                cx, cy = rng.randint(0, cs - 1), rng.randint(0, cs - 1)
-                rx, ry = rng.randint(14, 52), rng.randint(10, 32)
-                cv2.ellipse(ink_mask, (cx, cy), (rx, ry), rng.randint(0, 180), 0, 360, 1, -1)
-            # Keep a small 4px tone ring around mask_neg when possible so hole tone remains observable
-            near_hole = cv2.dilate(mask_neg, np.ones((9, 9), np.uint8)) > 0
-            ink_mask &= ((mask_neg == 0) & (~near_hole)).astype(np.uint8)
-            if ink_mask.any():
-                target[ink_mask > 0] = 0.0
-                gt_dens[ink_mask > 0] = 0.0
-                mask_pos[ink_mask > 0] = 0
+            # Draw crisp black frame around Panel 1
+            cnts_1, _ = cv2.findContours(p1.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            bm1 = np.zeros((cs, cs), dtype=np.uint8)
+            cv2.drawContours(bm1, cnts_1, -1, 1, bw)
+            target[bm1 > 0] = 0.0
+            gt_dens[bm1 > 0] = 0.0
+            tone_a_mask[bm1 > 0] = 0
 
-        # 50% Drafted-Line Mode vs 50% Blank-Hole Mode inside mask_neg
-        img_in = target.copy()
-        if rng.random() < 0.50:
+            mask_neg = punch_hole_mask(tone_a_mask, rng, hard_mode=self.hard_mode)
+            mask_pos = sample_human_pos_mask(tone_a_mask, mask_neg, rng, force_active=False, allow_zero_prob=0.45)
+            tag = f"v2_mpanel_{split_kind}"
+
+        # --- MODE 4 (15%): Clean / Aggressive Pure Tone Stress (keeps raw periodic precision razor-sharp!) ---
+        else:
+            mask_neg = punch_hole_mask(tone_a_mask, rng, hard_mode=True)
+            mask_pos = sample_human_pos_mask(tone_a_mask, mask_neg, rng, force_active=False, allow_zero_prob=0.50)
+            tag = "v2_pure_1m" if mask_pos.sum() == 0 else "v2_pure_2m"
+
+        # Subtle scan/print realism on 30% of synthetic samples (consistent across target & img_in!)
+        if rng.random() < 0.30:
+            target = _apply_scan_realism(target, rng)
+
+        # Clean contract inside mask_neg: 60% pure white (removal) vs 40% drafted hint ink lines (keep!)
+        # Clip hint lines to the active panel region so strokes never cross white page gutters into other panels.
+        if rng.random() < 0.40:
             lines = draw_random_ink_lines(cs, cs, rng).astype(np.float32)
-            # Lines exist in BOTH target (preserved!) and img_in (bare drafted lines on white!)
+            panel_clip = (tone_a_mask > 0) | (mask_neg > 0)
+            lines = np.where(panel_clip, lines, 255.0)
             target = np.minimum(target, lines)
             img_in = np.where(mask_neg > 0, lines, target)
             tag += "+lines"
@@ -767,8 +1421,8 @@ class MixedScreentoneExtenderDataset(Dataset):
             if len(ys) > 0:
                 k = rng.randint(0, len(ys) - 1)
                 cy, cx = int(ys[k]), int(xs[k])
-                y0 = max(0, min(h - cs, cy - cs // 2 + rng.randint(-40, 40)))
-                x0 = max(0, min(w - cs, cx - cs // 2 + rng.randint(-40, 40)))
+                y0 = max(0, min(h - cs, cy - cs // 2 + rng.randint(-48, 48)))
+                x0 = max(0, min(w - cs, cx - cs // 2 + rng.randint(-48, 48)))
             else:
                 y0, x0 = rng.randint(0, h - cs), rng.randint(0, w - cs)
             orig = orig[y0 : y0 + cs, x0 : x0 + cs]
@@ -778,13 +1432,13 @@ class MixedScreentoneExtenderDataset(Dataset):
         if rng.random() < 0.5:
             orig, mask, line = np.ascontiguousarray(orig[:, ::-1]), np.ascontiguousarray(mask[:, ::-1]), np.ascontiguousarray(line[:, ::-1])
 
-        mask_neg = punch_hole_mask(mask, rng)
-        # Keep mask_pos = 0 half the time (1-mask workflow), else rest of detected screentone cluster
-        mask_pos = np.zeros((cs, cs), dtype=np.uint8) if rng.random() < 0.55 else ((mask > 0) & (mask_neg == 0)).astype(np.uint8)
+        mask_neg = punch_hole_mask(mask, rng, hard_mode=self.hard_mode)
+        # Human-like partial brush dab OR 1-mask OR full cluster on real mined crops too!
+        mask_pos = sample_human_pos_mask(mask, mask_neg, rng, force_active=False, allow_zero_prob=0.45)
         tag = "real_1mask" if mask_pos.sum() == 0 else "real_2mask"
 
-        # 50% real Erika drafted lines vs 50% blank white hole inside mask_neg
-        if rng.random() < 0.50:
+        # 40% real Erika drafted lines vs 60% blank white hole inside mask_neg
+        if rng.random() < 0.40:
             img_in = np.where(mask_neg > 0, line, orig)
             tag += "+erika"
         else:
@@ -1042,7 +1696,125 @@ def build_val_cases(
     in3 = np.where(m_neg3 > 0, 255.0, f3)
     cases.append(("Synth Thin Border", in3, m_neg3, np.zeros_like(m_neg3), f3))
 
-    # 11 & 12. Real mined manga crops (held-out from cache if available)
+    # 11. V2 HARD: Corner-trapped gradient + panel frame + spiky hair w/ white rim + SMALL green brush mask_pos!
+    yy_h, xx_h = np.mgrid[0:cs, 0:cs].astype(np.float32)
+    dens_h = np.clip(40.0 + 145.0 * (yy_h / cs), 25.0, 225.0)
+    u_h = (xx_h * math.cos(math.pi / 4) + yy_h * math.sin(math.pi / 4)) / 4.5
+    v_h = (-xx_h * math.sin(math.pi / 4) + yy_h * math.cos(math.pi / 4)) / 4.5
+    gt_hc = cv2.GaussianBlur(
+        np.where(np.sqrt((u_h - np.round(u_h)) ** 2 + (v_h - np.round(v_h)) ** 2) < np.sqrt(np.clip(1.0 - dens_h / 255.0, 0.0, 1.0) / math.pi), 0.0, 255.0).astype(np.float32),
+        (3, 3), 0.5,
+    )
+    # Outer white gutter + thick black panel border
+    gt_hc[:, :16] = 255.0; gt_hc[:10, :] = 255.0; gt_hc[:, cs - 10 :] = 255.0
+    gt_hc[10:15, 16 : cs - 10] = 0.0; gt_hc[10:, 16:21] = 0.0; gt_hc[10:, cs - 15 : cs - 10] = 0.0
+    # Spiky black hair + white rim at bottom
+    hair_pts = np.array([[52, cs], [66, int(cs * 0.72)], [84, int(cs * 0.58)], [100, int(cs * 0.70)], [132, int(cs * 0.64)], [174, int(cs * 0.70)], [198, int(cs * 0.80)], [204, cs]], np.int32)
+    cv2.polylines(gt_hc, [hair_pts], False, 255.0, 10)
+    cv2.fillPoly(gt_hc, [hair_pts], 0.0)
+    mn_hc = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mn_hc, (int(cs * 0.77), int(cs * 0.34)), (int(cs * 0.19), int(cs * 0.28)), 0, 0, 360, 1, -1)
+    cv2.ellipse(mn_hc, (int(cs * 0.86), int(cs * 0.62)), (int(cs * 0.10), int(cs * 0.28)), 0, 0, 360, 1, -1)
+    mn_hc[:15, :] = 0; mn_hc[:, cs - 15 :] = 0
+    mp_hc = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mp_hc, (int(cs * 0.35), int(cs * 0.30)), (int(cs * 0.13), int(cs * 0.16)), 15, 0, 360, 1, -1)
+    cases.append(("V2 Hard Corner+HairRim+BrushPos", np.where(mn_hc > 0, 255.0, gt_hc), mn_hc, mp_hc, gt_hc))
+
+    # 12. V2 HARD: 2-Tone conflict with SMALL 12% brush dab mask_pos (instead of full right zone!)
+    if s_gen.csp_renderer is not None:
+        mp_small = np.zeros((cs, cs), dtype=np.uint8)
+        cv2.circle(mp_small, (int(cs * 0.84), int(cs * 0.32)), 20, 1, -1)
+        cases.append(("V2 Hard 2Tone SmallBrushPos", np.where(m_neg_ab > 0, 255.0, gt_ab), m_neg_ab, mp_small, gt_ab))
+
+    # 13. V2 HARD: Multi-panel gutter crop (1-mask corner hole in Panel 1 + foreign dark tone in Panel 2)
+    t_p1, _ = s_gen.sample_field_with_density(cs, cs, random.Random(314))
+    t_p2, _ = s_gen.sample_field_with_density(cs, cs, random.Random(271))
+    gt_mp = np.full((cs, cs), 255.0, dtype=np.float32)
+    gt_mp[:, :146] = t_p1[:, :146]
+    gt_mp[:, 162:] = t_p2[:, 162:]
+    gt_mp[:, 143:147] = 0.0; gt_mp[:, 161:165] = 0.0
+    gt_mp[:10, :] = 255.0; gt_mp[10:14, :147] = 0.0; gt_mp[10:14, 161:] = 0.0
+    mn_mp = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mn_mp, (124, 66), (24, 48), 0, 0, 360, 1, -1)
+    mn_mp[:14, :] = 0; mn_mp[:, 143:] = 0
+    cases.append(("V2 Hard MultiPanel Gutter 1M", np.where(mn_mp > 0, 255.0, gt_mp), mn_mp, np.zeros_like(mn_mp), gt_mp))
+
+    # 14. V3 COMPLEX: Slanted 3-Panel Trapezoidal Layout + Hair w/ White Rim + Opposite Small BrushPos
+    yy_v, xx_v = np.mgrid[0:cs, 0:cs].astype(np.float32)
+    ang_s = math.radians(15.0)
+    proj_s = (xx_v - cs * 0.56) * math.cos(ang_s) + (yy_v - cs * 0.50) * math.sin(ang_s)
+    p_left = proj_s < -6.0
+    p_rt = (proj_s > 6.0) & (yy_v < cs * 0.46)
+    p_rb = (proj_s > 6.0) & (yy_v > cs * 0.54)
+    ta_s = gt_hc.copy()  # reuse clean 45d vertical gradient tone
+    tb_s = s_gen.sample_field(cs, cs, random.Random(501))
+    tc_s = s_gen.sample_field(cs, cs, random.Random(502))
+    gt_sl = np.full((cs, cs), 255.0, dtype=np.float32)
+    gt_sl[p_left] = ta_s[p_left]
+    gt_sl[p_rt] = tb_s[p_rt]
+    gt_sl[p_rb] = tc_s[p_rb]
+    for pm_s in (p_left, p_rt, p_rb):
+        cnts_s, _ = cv2.findContours(pm_s.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(gt_sl, cnts_s, -1, 0.0, 3)
+    # Corner hole hugging the slanted gutter inside Panel 1 + small opposite green brush dab on left!
+    mn_sl = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mn_sl, (int(cs * 0.46), int(cs * 0.28)), (32, 46), -15, 0, 360, 1, -1)
+    mn_sl &= cv2.erode(p_left.astype(np.uint8), np.ones((5, 5), np.uint8))
+    mp_sl = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.circle(mp_sl, (int(cs * 0.18), int(cs * 0.42)), 20, 1, -1)
+    mp_sl &= (p_left.astype(np.uint8) & (1 - mn_sl))
+    cases.append(("V3 Slanted 3Panel+Rim+BrushPos", np.where(mn_sl > 0, 255.0, gt_sl), mn_sl, mp_sl, gt_sl))
+
+    # 15. V3 COMPLEX: Floating Bordered Inset Panel w/ White Halo over Bleed Gradient Tone (1-Mask)
+    gt_ins = cv2.GaussianBlur(
+        np.where(np.sqrt((u_h - np.round(u_h)) ** 2 + (v_h - np.round(v_h)) ** 2) < np.sqrt(np.clip(1.0 - dens_h / 255.0, 0.0, 1.0) / math.pi), 0.0, 255.0).astype(np.float32),
+        (3, 3), 0.5,
+    )
+    ins_poly = np.array([[26, 22], [116, 22], [108, 128], [18, 128]], dtype=np.int32)
+    ins_m = np.zeros((cs, cs), dtype=np.uint8); cv2.fillPoly(ins_m, [ins_poly], 1)
+    ins_halo = cv2.dilate(ins_m, np.ones((15, 15), np.uint8))
+    gt_ins[ins_halo > 0] = 255.0
+    gt_ins[ins_m > 0] = tb_s[ins_m > 0]
+    cv2.polylines(gt_ins, [ins_poly], True, 0.0, 3)
+    mn_ins = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mn_ins, (164, 92), (44, 58), 10, 0, 360, 1, -1)
+    mn_ins &= (1 - ins_halo)
+    cases.append(("V3 Inset FloatPanel Bleed 1M", np.where(mn_ins > 0, 255.0, gt_ins), mn_ins, np.zeros_like(mn_ins), gt_ins))
+
+    # 16. V3 COMPLEX: Heavy Tapered Shuchusen Speedlines OUTSIDE Blank Hole (must NOT hallucinate lines inside!)
+    gt_sp_out = cv2.GaussianBlur(
+        np.where(np.sqrt((u_h - np.round(u_h)) ** 2 + (v_h - np.round(v_h)) ** 2) < np.sqrt(np.clip(1.0 - dens_h / 255.0, 0.0, 1.0) / math.pi), 0.0, 255.0).astype(np.float32),
+        (3, 3), 0.5,
+    )
+    mn_sp = np.zeros((cs, cs), dtype=np.uint8)
+    cv2.ellipse(mn_sp, (int(cs * 0.72), int(cs * 0.34)), (42, 54), 0, 0, 360, 1, -1)
+    rng_sp = random.Random(888)
+    sp_a = np.zeros((cs, cs), dtype=np.uint8)
+    for _ in range(56):
+        a = rng_sp.uniform(0.0, 2.0 * math.pi)
+        r_in = cs * rng_sp.uniform(0.24, 0.48)
+        hw = rng_sp.uniform(0.008, 0.024)
+        poly = np.array([
+            [int(cs * 0.45 + math.cos(a) * r_in), int(cs * 0.55 + math.sin(a) * r_in)],
+            [int(cs * 0.45 + math.cos(a - hw) * cs * 1.4), int(cs * 0.55 + math.sin(a - hw) * cs * 1.4)],
+            [int(cs * 0.45 + math.cos(a + hw) * cs * 1.4), int(cs * 0.55 + math.sin(a + hw) * cs * 1.4)],
+        ], dtype=np.int32)
+        cv2.fillPoly(sp_a, [poly], 255, lineType=cv2.LINE_AA)
+    sp_out_f = (sp_a.astype(np.float32) / 255.0) * (mn_sp == 0).astype(np.float32)
+    gt_sp_out = gt_sp_out * (1.0 - sp_out_f)
+    cases.append(("V3 Speedlines OUT (Blank)", np.where(mn_sp > 0, 255.0, gt_sp_out), mn_sp, np.zeros_like(mn_sp), gt_sp_out))
+
+    # 17. V3 COMPLEX: Tapered Motion Speedlines INSIDE Hole as Hints (must KEEP exact hinted lines!)
+    gt_sp_in = cv2.GaussianBlur(
+        np.where(np.sqrt((u_h - np.round(u_h)) ** 2 + (v_h - np.round(v_h)) ** 2) < np.sqrt(np.clip(1.0 - dens_h / 255.0, 0.0, 1.0) / math.pi), 0.0, 255.0).astype(np.float32),
+        (3, 3), 0.5,
+    )
+    sp_in_f = sp_a.astype(np.float32) / 255.0
+    gt_sp_in = gt_sp_in * (1.0 - sp_in_f)
+    hint_in = np.where(mn_sp > 0, 255.0 * (1.0 - sp_in_f), gt_sp_in)
+    cases.append(("V3 Speedlines IN (Hint Keep)", hint_in, mn_sp, np.zeros_like(mn_sp), gt_sp_in))
+
+    # 18 & 19. Real mined manga crops (held-out from cache if available)
     if len(ds.real_stems) >= 2:
         for r_i in range(2):
             img_in_r, m_neg_r, m_pos_r, gt_r, _, _, tag_r = ds._sample_real(rng)
@@ -1165,6 +1937,7 @@ def parse_args():
     ap.add_argument("--manga-dir", type=str, default="", help="Optional manga pages dir for --mine-real")
     ap.add_argument("--real-cache", type=str, default="", help="Optional mined real manga screentone cache dir")
     ap.add_argument("--csp-path", type=str, default="", help="Optional external screentone renderer path (loaded dynamically)")
+    ap.add_argument("--asset-bank", type=str, default="output/manga_composition_bank", help="Prebuilt statistical composition model & asset bank dir (built via scripts/build_manga_bank.py)")
     ap.add_argument("--out-dir", type=str, default="output/mangatone")
     ap.add_argument("--tb-dir", type=str, default="", help="Optional separate TensorBoard log dir (e.g. /content/tb/run on Colab SSD)")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing in FFT blocks (saves VRAM on 8GB GPUs)")
@@ -1220,6 +1993,7 @@ def main():
     ds = MixedScreentoneExtenderDataset(
         real_cache_dir=Path(args.real_cache) if args.real_cache else None,
         csp_path=Path(args.csp_path) if args.csp_path else None,
+        asset_bank_dir=Path(args.asset_bank) if args.asset_bank else None,
         crop_size=args.crop_size,
         real_prob=args.real_prob,
         length=args.steps * args.batch_size * args.grad_accum + 1000,

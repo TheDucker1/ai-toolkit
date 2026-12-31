@@ -82,7 +82,7 @@ class PositiveMaskEncoder(nn.Module):
         return self.mlp(stats)
 
 
-def _apply_2d_rope_grid(t: torch.Tensor, gh: int, gw: int, max_period: float = 32.0) -> torch.Tensor:
+def _apply_2d_rope_grid(t: torch.Tensor, gh: int, gw: int, max_period: float = 128.0) -> torch.Tensor:
     _, _, N, D = t.shape
     q = D // 4
     inv_f = math.pi / (max_period ** (torch.arange(0, q, device=t.device, dtype=torch.float32) / max(1, q - 1)))
@@ -193,16 +193,17 @@ class IntensityViT(nn.Module):
 
 
 def _rope1d_freq(t: torch.Tensor, L: int, circular: bool = False) -> torch.Tensor:
-    """1D RoPE along a frequency axis of length L on (B, heads, L, hd)."""
+    """1D RoPE along a frequency axis of length L on (B, heads, L, hd).
+    Both circular (fy) and non-circular (fx) axes use normalized frequency coordinates
+    so the rotary phase of any periodic screentone pitch is invariant to image H and W."""
     _, _, N, D = t.shape
     half = D // 2
     if circular:
         freqs = (2.0 ** torch.arange(0, half, device=t.device, dtype=torch.float32)) * (2.0 * math.pi / float(max(N, 2)))
+        pos = torch.arange(N, device=t.device, dtype=torch.float32)
     else:
-        freqs = math.pi / (
-            float(max(L, 16)) ** (torch.arange(0, half, device=t.device, dtype=torch.float32) / max(1, half - 1))
-        )
-    pos = torch.arange(N, device=t.device, dtype=torch.float32)
+        freqs = (2.0 ** torch.arange(0, half, device=t.device, dtype=torch.float32)) * math.pi
+        pos = torch.linspace(0.0, 1.0, max(N, 1), device=t.device, dtype=torch.float32)
     ang = torch.outer(pos, freqs)
     c, s = ang.cos().to(t.dtype)[None, None], ang.sin().to(t.dtype)[None, None]
     t1, t2 = t[..., :half], t[..., half:]
