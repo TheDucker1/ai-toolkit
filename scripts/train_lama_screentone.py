@@ -2348,10 +2348,10 @@ def main():
 
             int_val = 0.0
             if pred_int is not None and args.int_weight > 0.0:
-                # Strictly supervise Path 1 on synthetic samples with exact gt_dens ONLY (0 weight on real data!)
-                hm = has_int.view(-1, 1, 1, 1)
-                denom_i = hm.sum().clamp_min(1.0) * y_int.shape[2] * y_int.shape[3]
-                l_int = ((pred_int.float() - y_int.float()).abs() * hm).sum() / denom_i
+                # Strictly supervise Path 1 on synthetic samples with exact gt_dens ONLY (0 weight on real data!),
+                # heavily weighted on INFILL inside mask_neg (95% hole, 5% outside context)
+                w_int = (0.05 + 0.95 * m_neg.float()) * has_int.view(-1, 1, 1, 1)
+                l_int = ((pred_int.float() - y_int.float()).abs() * w_int).sum() / w_int.sum().clamp_min(1.0)
                 loss = loss + args.int_weight * l_int
                 int_val = l_int.item()
 
