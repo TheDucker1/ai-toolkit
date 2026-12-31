@@ -905,8 +905,9 @@ class AxialComplexFreqTransform(nn.Module):
     """Pure 1x rfft2 (zero 2x padding) with 1D Axial Complex Attention across all H fy-bins & W/2+1 fx-bins.
     Injects rfft2([mask_neg, mask_pos]) so attention learns full-spectrum complex mixing/unmixing."""
 
-    def __init__(self, in_ch: int, out_ch: int, attn_dim: int = 32):
+    def __init__(self, in_ch: int, out_ch: int, attn_dim: int = 32, grad_ckpt: bool = False):
         super().__init__()
+        self.grad_ckpt = grad_ckpt
         mid = out_ch // 2
         self.mid = mid
         self.conv1 = nn.Sequential(
@@ -979,7 +980,7 @@ class AxialComplexFreqTransform(nn.Module):
 
     def forward(self, x: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
         x1 = self.conv1(x)
-        if self.training:
+        if self.training and self.grad_ckpt:
             out = torch.utils.checkpoint.checkpoint(self._fft_core, x1, masks, use_reentrant=False)
         else:
             out = self._fft_core(x1, masks)
@@ -987,7 +988,7 @@ class AxialComplexFreqTransform(nn.Module):
 
 
 class AxialFFCBlock(nn.Module):
-    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1):
+    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1, grad_ckpt: bool = False):
         super().__init__()
         cg = int(ch * ratio_g)
         cl = ch - cg
@@ -995,7 +996,7 @@ class AxialFFCBlock(nn.Module):
         self.l2l = nn.Conv2d(cl, cl, 3, padding=dilation, dilation=dilation, padding_mode="reflect", bias=False)
         self.l2g = nn.Conv2d(cl, cg, 3, padding=1, padding_mode="reflect", bias=False)
         self.g2l = nn.Conv2d(cg, cl, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2g = AxialComplexFreqTransform(cg, cg, attn_dim=32)
+        self.g2g = AxialComplexFreqTransform(cg, cg, attn_dim=32, grad_ckpt=grad_ckpt)
         self.norm_l = nn.GroupNorm(8, cl)
         self.norm_g = nn.GroupNorm(8, cg)
         self.act = nn.SiLU(inplace=True)
@@ -1008,10 +1009,10 @@ class AxialFFCBlock(nn.Module):
 
 
 class AxialFFCResBlock(nn.Module):
-    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1):
+    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1, grad_ckpt: bool = False):
         super().__init__()
-        self.b1 = AxialFFCBlock(ch, ratio_g=0.5, dilation=dilation)
-        self.b2 = AxialFFCBlock(ch, ratio_g=0.5, dilation=1)
+        self.b1 = AxialFFCBlock(ch, ratio_g=0.5, dilation=dilation, grad_ckpt=grad_ckpt)
+        self.b2 = AxialFFCBlock(ch, ratio_g=0.5, dilation=1, grad_ckpt=grad_ckpt)
         self.film = nn.Linear(cond_dim, ch * 2)
         nn.init.zeros_(self.film.weight)
         nn.init.zeros_(self.film.bias)
@@ -1031,7 +1032,14 @@ class AxialFreqViTNet(nn.Module):
       - Merger:             1x Conv + SimpleResBlock on cat([h_tone, f_int]) -> pixel
     """
 
-    def __init__(self, in_ch: int = 3, base: int = 64, dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4), cond_dim: int = 128):
+    def __init__(
+        self,
+        in_ch: int = 3,
+        base: int = 64,
+        dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4),
+        cond_dim: int = 128,
+        grad_ckpt: bool = False,
+    ):
         super().__init__()
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, base, 5, padding=2, padding_mode="reflect"),
@@ -1042,7 +1050,7 @@ class AxialFreqViTNet(nn.Module):
             nn.SiLU(inplace=True),
         )
         self.pos_enc = LearnedPosEncoder(base, cond_dim=cond_dim)
-        self.ffc = nn.ModuleList([AxialFFCResBlock(base, cond_dim=cond_dim, dilation=d) for d in dilations])
+        self.ffc = nn.ModuleList([AxialFFCResBlock(base, cond_dim=cond_dim, dilation=d, grad_ckpt=grad_ckpt) for d in dilations])
         self.int_vit = Patch16IntensityViT(in_ch=in_ch, dim=64, depth=3, heads=4, out_ch=16)
         self.head = nn.Sequential(
             nn.Conv2d(base + 16, base, 3, padding=1, padding_mode="reflect"),
@@ -2160,6 +2168,8 @@ def parse_args():
     ap.add_argument("--real-cache", type=str, default="", help="Optional mined real manga screentone cache dir")
     ap.add_argument("--csp-path", type=str, default="", help="Optional external screentone renderer path (loaded dynamically)")
     ap.add_argument("--out-dir", type=str, default="output/lama_screentone")
+    ap.add_argument("--tb-dir", type=str, default="", help="Optional separate TensorBoard log dir (e.g. /content/tb/run on Colab SSD instead of Drive)")
+    ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing in axial_vit FFT blocks (saves VRAM on 8GB GPUs, slower by ~30%)")
     ap.add_argument("--resume", type=str, default="", help="Optional .pt checkpoint to resume from (strict=False)")
     ap.add_argument("--auto-resume", action="store_true", help="Automatically resume full training state (step/opt/sched/ema) from <out-dir>/training_state.pt if present")
     ap.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Mixed precision mode (auto selects bf16 on Ampere+/Blackwell, fp16+GradScaler on T4/Volta)")
@@ -2235,12 +2245,14 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(log_dir=str(out_dir / "tb")) if SummaryWriter is not None else None
+    tb_dir = Path(args.tb_dir) if args.tb_dir else (out_dir / "tb")
+    tb_dir.mkdir(parents=True, exist_ok=True)
+    writer = SummaryWriter(log_dir=str(tb_dir)) if SummaryWriter is not None else None
     if writer is not None:
-        print(f"TensorBoard logging -> {out_dir / 'tb'}", flush=True)
+        print(f"TensorBoard logging -> {tb_dir}", flush=True)
 
     if args.arch == "axial_vit":
-        net = AxialFreqViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4)).to(device)
+        net = AxialFreqViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4), grad_ckpt=args.grad_ckpt).to(device)
     elif args.arch == "herm2x_vit":
         net = Hermitian2xViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4), fft_pad=args.fft_pad).to(device)
     elif args.arch == "v4_ctr2x":
