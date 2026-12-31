@@ -1,26 +1,17 @@
-"""LaMa-tiny (Pixel-Space FFC-ResNet) Screentone Extension & Fill Trainer.
+"""MangaTone (Two-Path Axial-FFT + Intensity-ViT) Screentone Inpainting Trainer.
 
-3-channel input: [image_in, mask_neg, mask_pos]
-  - image_in : grayscale manga crop in [0, 1] (with either blank white hole OR
-               bare drafted lineart directly inside mask_neg!)
-  - mask_neg : binary mask of region to fill in
-  - mask_pos : optional donor screentone mask (all-zeros 50% of training steps so
-               normal 1-mask usage works without drawing mask_pos!)
+Architecture (single source of truth in `mangatone/model.py`):
+  - Path 1 (Intensity): Patch-16 2D-RoPE QK-Norm SwiGLU ViT (128d x 6) + 4-stage progressive decoder
+  - Path 2 (Tone):      6x Axial FFC-ResNet (1x rfft2 + 1D Axial Complex Freq Attention + mask_pos FiLM)
+  - Merger:             GroupNorm(h_tone) + 3-layer Conv3x3-SiLU head (no GroupNorm after concat)
 
-Training data mixes:
-  - 60% on-the-fly synthetic stream (CSP + general analytic sheared lattices +
-    multi-layer moire + Bayer dithering + scan blur/JPEG + distractors)
-  - 40% auto-mined real manga stream (mined once from mangads_flat via DINOv3
-    L3+L6 -> PCA(12D) -> DPGMM -> KM+GMM -> close/erode -> FFT SNR + draft_p,
-    paired with real Erika lineart for drafted-line mode).
+Losses (final):
+  - Masked Pixel L1 (1.0) + Complex 2D FFT (2.0)
+  - Hole-weighted L2 intensity probe (--int-weight 15.0, strictly on exact synthetic gt_dens, 0 on real)
+  - Optional DINOv3 4x zoomed-out patch-token perceptual chord distance (--dino-weight 0.35, synthetic + real)
 
-Usage:
-  1. Mine real manga screentone cache (one-time, fast):
-     python scripts/train_lama_screentone.py --mine-real 500
-  2. Preview dataloader samples (verify what enters training):
-     python scripts/train_lama_screentone.py --preview-data 8
-  3. Train locally on RTX 5060 (8 GB VRAM):
-     python scripts/train_lama_screentone.py --steps 30000 --batch-size 4 --grad-accum 2
+3-channel input: [image_in, mask_neg, mask_pos] in [0, 1].
+External screentone renderer (--csp-path) is loaded dynamically by path reference only.
 """
 
 from __future__ import annotations
@@ -53,1064 +44,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-
 # ---------------------------------------------------------------------------
-# 1. Two-Path Architecture:
-#    Path 1 (Tone): Strict 1x Phase-Preserving Polar-FFT FFC-ResNet -> Unit Hypersphere
-#    Path 2 (Intensity + Ink): Lightweight Multi-Scale U-Net (1x -> 1/4x -> 1/16x -> 1x)
-#    Merger / Decoder: FiLM-gated halftone fusion of (F_tone_unit, F_int) -> pixel
+# 1. Final Model Architecture (imported from standalone `mangatone` package)
 # ---------------------------------------------------------------------------
-class PolarSpectralTransform(nn.Module):
-    """Phase-preserving complex/polar FFT block (zero SiLU(real)/SiLU(imag) phase warping).
-    Uses a peak-relative magnitude gate followed by a 2-layer circular-padded 3x3 complex CNN
-    (d=1 -> polar SiLU(|z|) -> d=2, 7x7 complex RF in FFT space) to aggregate complex bin clusters
-    for continuous non-integer frequencies."""
-
-    def __init__(self, in_ch: int, out_ch: int):
-        super().__init__()
-        mid = out_ch // 2
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_ch, mid, 1, bias=False),
-            nn.GroupNorm(8, mid),
-            nn.SiLU(inplace=True),
-        )
-        # Peak-relative magnitude gate on [mag_rel, log1p(mag_norm), |fy|*2, fx*2]
-        self.gate = nn.Sequential(
-            nn.Conv2d(mid * 2 + 2, mid, 1),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(mid, mid, 1),
-        )
-        nn.init.zeros_(self.gate[-1].weight)
-        nn.init.zeros_(self.gate[-1].bias)
-        self.tau = nn.Parameter(torch.full((1, mid, 1, 1), 0.25))
-        self.sharp = nn.Parameter(torch.full((1, mid, 1, 1), 8.0))
-
-        # 2-layer phase-equivariant complex 3x3 CNN in FFT space (d=1 -> d=2 = 7x7 RF)
-        self.wr1 = nn.Conv2d(mid, mid, 3, padding=0, bias=False)
-        self.wi1 = nn.Conv2d(mid, mid, 3, padding=0, bias=False)
-        self.wr2 = nn.Conv2d(mid, mid, 3, padding=0, dilation=2, bias=False)
-        self.wi2 = nn.Conv2d(mid, mid, 3, padding=0, dilation=2, bias=False)
-        for wr, wi in [(self.wr1, self.wi1), (self.wr2, self.wi2)]:
-            nn.init.zeros_(wr.weight)
-            nn.init.zeros_(wi.weight)
-            with torch.no_grad():
-                wr.weight[:, :, 1, 1].copy_(torch.eye(mid))
-
-        self.conv2 = nn.Conv2d(mid, out_ch, 1, bias=False)
-
-    @staticmethod
-    def _pad_fft(t: torch.Tensor, p: int = 1) -> torch.Tensor:
-        # Circular pad along H (wrap-around across Nyquist), reflect pad along W (rfft half-plane)
-        t = F.pad(t, (p, p, 0, 0), mode="reflect")
-        t = F.pad(t, (0, 0, p, p), mode="circular")
-        return t
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x1 = self.conv1(x)
-        dtype_in = x1.dtype
-        x_f = x1.float()
-        B, C, H, W = x_f.shape
-
-        z = torch.fft.rfft2(x_f, norm="ortho")
-        zr, zi = z.real, z.imag
-        mag = torch.sqrt(zr * zr + zi * zi + 1e-8)
-        mag_rel = mag / (mag.amax(dim=(2, 3), keepdim=True) + 1e-5)
-        mag_norm = torch.log1p(mag / (mag.mean(dim=(2, 3), keepdim=True) + 1e-5))
-
-        fy = torch.fft.fftfreq(H, device=x.device, dtype=torch.float32).abs() * 2.0
-        fx = torch.fft.rfftfreq(W, device=x.device, dtype=torch.float32) * 2.0
-        pe = torch.stack(torch.meshgrid(fy, fx, indexing="ij"), dim=0).unsqueeze(0).expand(B, -1, -1, -1)
-
-        g_in = torch.cat([mag_rel, mag_norm, pe], dim=1).to(dtype_in)
-        g_logits = self.gate(g_in).float() + self.sharp.float() * (mag_rel - self.tau.float())
-        g = torch.sigmoid(g_logits)
-
-        # Multiply complex z by real gain g -> exact phase preservation
-        gr, gi = (zr * g).to(dtype_in), (zi * g).to(dtype_in)
-
-        # Complex 3x3 conv #1 (d=1)
-        pr1, pi1 = self._pad_fft(gr, 1), self._pad_fft(gi, 1)
-        r1 = (self.wr1(pr1) - self.wi1(pi1)).float()
-        i1 = (self.wr1(pi1) + self.wi1(pr1)).float()
-
-        # Phase-preserving polar nonlinearity: scale magnitude by sigmoid(|z|) (= silu(|z|)/|z|)
-        m1 = torch.sqrt(r1 * r1 + i1 * i1 + 1e-8)
-        sc1 = torch.sigmoid(m1)
-        r1 = (r1 * sc1).to(dtype_in)
-        i1 = (i1 * sc1).to(dtype_in)
-
-        # Complex 3x3 conv #2 (d=2 -> 7x7 complex RF)
-        pr2, pi2 = self._pad_fft(r1, 2), self._pad_fft(i1, 2)
-        or_ = (self.wr2(pr2) - self.wi2(pi2)).float()
-        oi_ = (self.wr2(pi2) + self.wi2(pr2)).float()
-
-        out = torch.fft.irfft2(torch.complex(or_, oi_), s=(H, W), norm="ortho").to(dtype_in)
-        return self.conv2(x1 + out)
-
-
-class FFCBlock(nn.Module):
-    """Split dilated-local-conv + phase-preserving global Polar-FFT spectral block."""
-
-    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1):
-        super().__init__()
-        cg = int(ch * ratio_g)
-        cl = ch - cg
-        self.cl, self.cg = cl, cg
-        self.l2l = nn.Conv2d(cl, cl, 3, padding=dilation, dilation=dilation, padding_mode="reflect", bias=False)
-        self.l2g = nn.Conv2d(cl, cg, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2l = nn.Conv2d(cg, cl, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2g = PolarSpectralTransform(cg, cg)
-        self.norm_l = nn.GroupNorm(8, cl)
-        self.norm_g = nn.GroupNorm(8, cg)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xl, xg = x[:, : self.cl], x[:, self.cl :]
-        out_l = self.act(self.norm_l(self.l2l(xl) + self.g2l(xg)))
-        out_g = self.act(self.norm_g(self.l2g(xl) + self.g2g(xg)))
-        return torch.cat([out_l, out_g], dim=1)
-
-
-class FFCResBlock(nn.Module):
-    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1):
-        super().__init__()
-        self.b1 = FFCBlock(ch, ratio_g=0.5, dilation=dilation)
-        self.b2 = FFCBlock(ch, ratio_g=0.5, dilation=1)
-        self.film = nn.Linear(cond_dim, ch * 2)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-
-    def forward(self, x: torch.Tensor, cond: torch.Tensor | None = None, has_pos: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.b1(x)
-        if cond is not None and has_pos is not None:
-            gb = self.film(cond).unsqueeze(-1).unsqueeze(-1)
-            gamma, beta = gb.chunk(2, dim=1)
-            gate = has_pos.view(-1, 1, 1, 1).to(h.dtype)
-            h = h * (1.0 + gate * gamma) + gate * beta
-        return x + self.b2(h)
-
-
-class MaskedStatsEncoder(nn.Module):
-    """Pools [mean, std] over mask_pos onto a unit hypersphere for FiLM conditioning."""
-
-    def __init__(self, feat_ch: int, cond_dim: int = 128):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(feat_ch * 2, cond_dim),
-            nn.SiLU(inplace=True),
-            nn.Linear(cond_dim, cond_dim),
-        )
-
-    def forward(self, feat: torch.Tensor, mask_pos_small: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        m = mask_pos_small.float()
-        f = feat.float()
-        area = m.sum(dim=(2, 3))
-        has_pos = (area.squeeze(1) > 1.0).float()
-        denom = area.clamp_min(1.0)
-        mu = (f * m).sum(dim=(2, 3)) / denom
-        var = (((f - mu.unsqueeze(-1).unsqueeze(-1)) ** 2) * m).sum(dim=(2, 3)) / denom
-        sd = var.clamp_min(1e-6).sqrt()
-        stats = torch.cat([mu, sd], dim=1).to(feat.dtype)
-        emb = F.normalize(self.mlp(stats).float(), dim=-1).to(feat.dtype)
-        return emb, has_pos
-
-
-class SimpleResBlock(nn.Module):
-    def __init__(self, ch: int):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(ch, ch, 3, padding=1, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, ch),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(ch, ch, 3, padding=1, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, ch),
-        )
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(x + self.net(x))
-
-
-class Up2xConv3x3(nn.Module):
-    """Resize-convolution (2x bilinear upsample + 3x3 conv): zero checkerboard / 16x16 grid artifacts."""
-
-    def __init__(self, in_ch: int, out_ch: int):
-        super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, 3, padding=1, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, out_ch),
-            nn.SiLU(inplace=True),
-        )
-
-    def forward(self, x: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
-        return self.conv(F.interpolate(x, size=target_hw, mode="bilinear", align_corners=False))
-
-
-class IntensityUNet(nn.Module):
-    """Smooth 2x-step multi-scale U-Net (1x -> 1/2x -> 1/4x -> 1/8x -> 1/16x -> ... -> 1x)
-    using 2x bilinear + Conv3x3 resize-convolutions (eliminates 16x16 upsampling grid)."""
-
-    def __init__(self, in_ch: int = 3, out_ch: int = 32):
-        super().__init__()
-        self.e1 = nn.Sequential(nn.Conv2d(in_ch, 32, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 32), nn.SiLU(inplace=True), SimpleResBlock(32))
-        self.e2 = nn.Sequential(nn.Conv2d(32, 32, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 32), nn.SiLU(inplace=True), SimpleResBlock(32))
-        self.e3 = nn.Sequential(nn.Conv2d(32, 48, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 48), nn.SiLU(inplace=True), SimpleResBlock(48))
-        self.e4 = nn.Sequential(nn.Conv2d(48, 64, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 64), nn.SiLU(inplace=True), SimpleResBlock(64))
-        self.bot = nn.Sequential(nn.Conv2d(64, 64, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 64), nn.SiLU(inplace=True), SimpleResBlock(64), SimpleResBlock(64))
-
-        self.u4 = Up2xConv3x3(64, 64)
-        self.d4 = nn.Sequential(nn.Conv2d(128, 48, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 48), nn.SiLU(inplace=True), SimpleResBlock(48))
-        self.u3 = Up2xConv3x3(48, 48)
-        self.d3 = nn.Sequential(nn.Conv2d(96, 32, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 32), nn.SiLU(inplace=True), SimpleResBlock(32))
-        self.u2 = Up2xConv3x3(32, 32)
-        self.d2 = nn.Sequential(nn.Conv2d(64, 32, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, 32), nn.SiLU(inplace=True), SimpleResBlock(32))
-        self.u1 = Up2xConv3x3(32, 32)
-        self.d1 = nn.Sequential(nn.Conv2d(64, out_ch, 3, padding=1, padding_mode="reflect", bias=False), nn.GroupNorm(8, out_ch), nn.SiLU(inplace=True), SimpleResBlock(out_ch))
-        self.aux_head = nn.Conv2d(out_ch, 1, 1)
-
-    @staticmethod
-    def _down2(t: torch.Tensor) -> torch.Tensor:
-        return F.interpolate(t, size=(max(2, t.shape[2] // 2), max(2, t.shape[3] // 2)), mode="area")
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        s1 = self.e1(x)
-        s2 = self.e2(self._down2(s1))
-        s3 = self.e3(self._down2(s2))
-        s4 = self.e4(self._down2(s3))
-        b = self.bot(self._down2(s4))
-
-        x4 = self.d4(torch.cat([self.u4(b, s4.shape[-2:]), s4], dim=1))
-        x3 = self.d3(torch.cat([self.u3(x4, s3.shape[-2:]), s3], dim=1))
-        x2 = self.d2(torch.cat([self.u2(x3, s2.shape[-2:]), s2], dim=1))
-        f_int = self.d1(torch.cat([self.u1(x2, s1.shape[-2:]), s1], dim=1))
-        pred_int = torch.sigmoid(self.aux_head(f_int))
-        return f_int, pred_int
-
-
-class LaMaTinyScreentoneNet(nn.Module):
-    """Two-Path Factorized Screentone Network:
-      - Path 1 (Tone): Strict 1x Phase-Preserving Polar-FFT FFC-ResNet -> Unit Hypersphere (S^{C-1})
-      - Path 2 (Intensity + Ink): Multi-scale IntensityUNet (1x -> 1/4x -> 1/16x -> 1x)
-      - Merger / Decoder: FiLM-gated halftone fusion of (F_tone_unit, F_int) -> pixel
-    """
-
-    def __init__(self, in_ch: int = 3, base: int = 64, int_ch: int = 32, dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4), cond_dim: int = 128):
-        super().__init__()
-        # Path 1: Tone / Carrier path takes raw [img_in, mask_neg, mask_pos]
-        self.tone_stem = nn.Sequential(
-            nn.Conv2d(in_ch, base, 5, padding=2, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-        )
-        self.pos_enc = MaskedStatsEncoder(base, cond_dim=cond_dim)
-        self.ffc = nn.ModuleList([FFCResBlock(base, cond_dim=cond_dim, dilation=d) for d in dilations])
-
-        # Path 2: Intensity + Drafted Ink U-Net
-        self.int_unet = IntensityUNet(in_ch=in_ch, out_ch=int_ch)
-
-        # Halftone Merger / Decoder: F_int modulates hypersphere F_tone via FiLM
-        self.tone_mod = nn.Conv2d(int_ch, base * 2, 1)
-        self.decoder = nn.Sequential(
-            nn.Conv2d(base + int_ch, base, 3, padding=1, padding_mode="reflect", bias=False),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            SimpleResBlock(base),
-            SimpleResBlock(base),
-            nn.Conv2d(base, 1, 3, padding=1, padding_mode="reflect"),
-        )
-
-    def forward(self, x: torch.Tensor, return_aux: bool = False):
-        # Path 1: 1x Phase-Preserving Polar-FFT Tone Stream -> Unit Hypersphere S^{base-1}
-        h_tone = self.tone_stem(x)
-        cond, has_pos = self.pos_enc(h_tone, x[:, 2:3])
-        for blk in self.ffc:
-            h_tone = blk(h_tone, cond=cond, has_pos=has_pos)
-        f_tone = F.normalize(h_tone.float(), dim=1, eps=1e-4).to(h_tone.dtype)
-
-        # Path 2: Multi-scale Intensity + Drafted Ink U-Net
-        f_int, pred_int = self.int_unet(x)
-
-        # Halftone Merger / Decoder
-        gamma, beta = self.tone_mod(f_int).chunk(2, dim=1)
-        h_mod = f_tone * (1.0 + gamma) + beta
-        pred = torch.sigmoid(self.decoder(torch.cat([h_mod, f_int], dim=1)))
-
-        if return_aux:
-            return pred, pred_int
-        return pred
-
-
-# ---------------------------------------------------------------------------
-# 1b. Patch-4 2D-RoPE QK-Norm (Hypersphere) Transformer (Zero FFT!)
-# ---------------------------------------------------------------------------
-def _apply_2d_rope(t: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
-    """Applies exact orthogonal 2D RoPE on (B, heads, gh*gw, head_dim) where head_dim % 4 == 0."""
-    B, nh, N, D = t.shape
-    q = D // 4
-    inv_f = 1.0 / (10000.0 ** (torch.arange(0, q, device=t.device, dtype=torch.float32) / q))
-    yy = torch.arange(gh, device=t.device, dtype=torch.float32)
-    xx = torch.arange(gw, device=t.device, dtype=torch.float32)
-    fy = torch.outer(yy, inv_f)[:, None, :].expand(gh, gw, q).reshape(N, q)
-    fx = torch.outer(xx, inv_f)[None, :, :].expand(gh, gw, q).reshape(N, q)
-    cy, sy = fy.cos().to(t.dtype), fy.sin().to(t.dtype)
-    cx, sx = fx.cos().to(t.dtype), fx.sin().to(t.dtype)
-    t1, t2, t3, t4 = t[..., :q], t[..., q : 2 * q], t[..., 2 * q : 3 * q], t[..., 3 * q : 4 * q]
-    return torch.cat([t1 * cy - t2 * sy, t1 * sy + t2 * cy, t3 * cx - t4 * sx, t3 * sx + t4 * cx], dim=-1)
-
-
-class RoPEQKNormBlock(nn.Module):
-    """Full 2D Self-Attention on the unit hypersphere (QK-Norm + 2D RoPE) + 3x3 Conv-FFN."""
-
-    def __init__(self, dim: int = 192, heads: int = 6, mlp_ratio: int = 3):
-        super().__init__()
-        self.heads = heads
-        self.hd = dim // heads
-        self.n1 = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.proj = nn.Linear(dim, dim)
-        self.scale = nn.Parameter(torch.full((1, heads, 1, 1), 12.0))
-
-        self.n2 = nn.LayerNorm(dim)
-        hid = dim * mlp_ratio
-        self.fc1 = nn.Linear(dim, hid)
-        self.dw = nn.Conv2d(hid, hid, 3, padding=1, groups=hid, padding_mode="reflect")
-        self.fc2 = nn.Linear(hid, dim)
-
-    def forward(self, x: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
-        B, N, D = x.shape
-        q, k, v = self.qkv(self.n1(x)).reshape(B, N, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
-        # QK-Norm onto unit hypersphere S^{hd-1}; 2D RoPE rotates strictly ON the sphere!
-        q = _apply_2d_rope(F.normalize(q.float(), dim=-1).to(q.dtype), gh, gw) * self.scale.to(q.dtype)
-        k = _apply_2d_rope(F.normalize(k.float(), dim=-1).to(k.dtype), gh, gw)
-        a = F.scaled_dot_product_attention(q, k, v, scale=1.0)
-        x = x + self.proj(a.transpose(1, 2).reshape(B, N, D))
-
-        m = self.fc1(self.n2(x)).transpose(1, 2).reshape(B, -1, gh, gw)
-        m = F.silu(self.dw(m)).reshape(B, -1, N).transpose(1, 2)
-        x = x + self.fc2(m)
-        return x
-
-
-class Patch4RoPENet(nn.Module):
-    """Zero-FFT Screentone Extender:
-      - Lossless 4x4 patch projection (Conv 4x4 s=4 == PixelUnshuffle(4) + Linear)
-      - Full 2D Hypersphere Attention (QK-Norm + 2D RoPE) + 3x3 Conv-FFN
-      - PixelShuffle(4) + 1x Conv3x3 Refiner with raw [img_in, mask_neg, mask_pos] skip
-    Zero toroidal W/P wrap-around, zero (1-f) hole decay, native arbitrary resolution."""
-
-    def __init__(self, in_ch: int = 3, dim: int = 192, depth: int = 8, heads: int = 6):
-        super().__init__()
-        self.patch_in = nn.Conv2d(in_ch, dim, 4, stride=4)
-        self.blocks = nn.ModuleList([RoPEQKNormBlock(dim=dim, heads=heads, mlp_ratio=3) for _ in range(depth)])
-        self.norm_out = nn.LayerNorm(dim)
-        self.patch_out = nn.Linear(dim, 16 * 16)  # 16 channels/pixel after PixelShuffle(4)
-        self.refiner = nn.Sequential(
-            nn.Conv2d(16 + in_ch, 32, 3, padding=1, padding_mode="reflect"),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(32, 32, 3, padding=1, padding_mode="reflect"),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(32, 1, 3, padding=1, padding_mode="reflect"),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, C, H, W = x.shape
-        ph, pw = (4 - H % 4) % 4, (4 - W % 4) % 4
-        xp = F.pad(x, (0, pw, 0, ph), mode="reflect") if (ph or pw) else x
-        t = self.patch_in(xp)
-        gh, gw = t.shape[2], t.shape[3]
-        tok = t.flatten(2).transpose(1, 2)
-        for blk in self.blocks:
-            tok = blk(tok, gh, gw)
-        feat = self.patch_out(self.norm_out(tok)).transpose(1, 2).reshape(B, 256, gh, gw)
-        feat = F.pixel_shuffle(feat, 4)[:, :, :H, :W]
-        return torch.sigmoid(self.refiner(torch.cat([feat, x], dim=1)))
-
-
-# ---------------------------------------------------------------------------
-# 1c. Lean V4 Centered-2x Oversampled FFT-ResNet (~0.74M params, Zero IntensityUNet)
-#     Zero-mean centered 2x zero-padding eliminates toroidal wrap-around and
-#     compresses continuous non-integer frequencies into compact 4-10 bin clusters
-#     that 3x3 FFT conv recovers accurately without discrete-bin snapping.
-# ---------------------------------------------------------------------------
-class CenteredPaddedSpectralTransform(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, fft_pad: int = 2, fu_k: int = 3):
-        super().__init__()
-        self.fft_pad = fft_pad
-        self.fu_k = fu_k
-        mid = out_ch // 2
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_ch, mid, 1, bias=False),
-            nn.GroupNorm(8, mid),
-            nn.SiLU(inplace=True),
-        )
-        self.fu = nn.Sequential(
-            nn.Conv2d(mid * 2 + 2, mid * 2, fu_k, padding=0, bias=False),
-            nn.GroupNorm(8, mid * 2),
-            nn.SiLU(inplace=True),
-        )
-        self.conv2 = nn.Conv2d(mid, out_ch, 1, bias=False)
-
-    def _fft_core(self, x1: torch.Tensor) -> torch.Tensor:
-        dtype_in = x1.dtype
-        x_f = x1.float()
-        B, C, H, W = x_f.shape
-        if self.fft_pad > 1:
-            Hp, Wp = H * self.fft_pad, W * self.fft_pad
-            ph0 = (Hp - H) // 2
-            pw0 = (Wp - W) // 2
-            # Subtract per-channel spatial mean before zero-padding so padding border has zero DC step cliff
-            x_c = x_f - x_f.mean(dim=(2, 3), keepdim=True)
-            x_pad = F.pad(x_c, (pw0, Wp - W - pw0, ph0, Hp - H - ph0), mode="constant", value=0.0)
-        else:
-            Hp, Wp, ph0, pw0 = H, W, 0, 0
-            x_pad = x_f
-
-        z = torch.fft.rfft2(x_pad, norm="ortho") * float(self.fft_pad)
-        fy = torch.fft.fftfreq(Hp, device=x1.device, dtype=torch.float32).abs() * 2.0
-        fx = torch.fft.rfftfreq(Wp, device=x1.device, dtype=torch.float32) * 2.0
-        pe = torch.stack(torch.meshgrid(fy, fx, indexing="ij"), dim=0).unsqueeze(0).expand(B, -1, -1, -1)
-        feat = torch.cat([z.real, z.imag, pe], dim=1).to(dtype_in)
-        if self.fu_k > 1:
-            p = self.fu_k // 2
-            feat = F.pad(feat, (p, p, 0, 0), mode="reflect")
-            feat = F.pad(feat, (0, 0, p, p), mode="circular")
-        feat = self.fu(feat).float()
-        zr, zi = feat.chunk(2, dim=1)
-        out_full = torch.fft.irfft2(torch.complex(zr, zi), s=(Hp, Wp), norm="ortho")
-        return out_full[:, :, ph0 : ph0 + H, pw0 : pw0 + W].to(dtype_in)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x1 = self.conv1(x)
-        if self.training and self.fft_pad > 1:
-            out = torch.utils.checkpoint.checkpoint(self._fft_core, x1, use_reentrant=False)
-        else:
-            out = self._fft_core(x1)
-        return self.conv2(x1 + out)
-
-
-class V4PaddedFFCBlock(nn.Module):
-    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1, fft_pad: int = 2, fu_k: int = 3):
-        super().__init__()
-        cg = int(ch * ratio_g)
-        cl = ch - cg
-        self.cl, self.cg = cl, cg
-        self.l2l = nn.Conv2d(cl, cl, 3, padding=dilation, dilation=dilation, padding_mode="reflect", bias=False)
-        self.l2g = nn.Conv2d(cl, cg, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2l = nn.Conv2d(cg, cl, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2g = CenteredPaddedSpectralTransform(cg, cg, fft_pad=fft_pad, fu_k=fu_k)
-        self.norm_l = nn.GroupNorm(8, cl)
-        self.norm_g = nn.GroupNorm(8, cg)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xl, xg = x[:, : self.cl], x[:, self.cl :]
-        out_l = self.act(self.norm_l(self.l2l(xl) + self.g2l(xg)))
-        out_g = self.act(self.norm_g(self.l2g(xl) + self.g2g(xg)))
-        return torch.cat([out_l, out_g], dim=1)
-
-
-class V4PaddedFFCResBlock(nn.Module):
-    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1, fft_pad: int = 2, fu_k: int = 3):
-        super().__init__()
-        self.b1 = V4PaddedFFCBlock(ch, ratio_g=0.5, dilation=dilation, fft_pad=fft_pad, fu_k=fu_k)
-        self.b2 = V4PaddedFFCBlock(ch, ratio_g=0.5, dilation=1, fft_pad=fft_pad, fu_k=fu_k)
-        self.film = nn.Linear(cond_dim, ch * 2)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-
-    def forward(self, x: torch.Tensor, cond: torch.Tensor | None = None, has_pos: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.b1(x)
-        if cond is not None and has_pos is not None:
-            gb = self.film(cond).unsqueeze(-1).unsqueeze(-1)
-            gamma, beta = gb.chunk(2, dim=1)
-            gate = has_pos.view(-1, 1, 1, 1).to(h.dtype)
-            h = h * (1.0 + gate * gamma) + gate * beta
-        return x + self.b2(h)
-
-
-class V4CenteredPaddedNet(nn.Module):
-    """Lean 1x FFC-ResNet with zero-mean centered 2x oversampled FFT + 3x3 FFT conv (zero IntensityUNet)."""
-
-    def __init__(
-        self,
-        in_ch: int = 3,
-        base: int = 64,
-        dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4),
-        cond_dim: int = 128,
-        fft_pad: int = 2,
-        fu_k: int = 3,
-    ):
-        super().__init__()
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_ch, base, 5, padding=2, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-        )
-        self.pos_enc = MaskedStatsEncoder(base, cond_dim=cond_dim)
-        self.ffc = nn.ModuleList(
-            [V4PaddedFFCResBlock(base, cond_dim=cond_dim, dilation=d, fft_pad=fft_pad, fu_k=fu_k) for d in dilations]
-        )
-        self.head = nn.Sequential(
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, 1, 3, padding=1, padding_mode="reflect"),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.stem(x)
-        cond, has_pos = self.pos_enc(h, x[:, 2:3])
-        for blk in self.ffc:
-            h = blk(h, cond=cond, has_pos=has_pos)
-        return torch.sigmoid(self.head(h))
-
-
-# ---------------------------------------------------------------------------
-# 1d. Exact Hermitian-Symmetric 2x Centered FFT + Tiny Patch-16 Intensity ViT
-#     Path 1 (Intensity): Patch-16 2D-RoPE QK-Norm ViT (~130k params, raw x,
-#                         supervised ONLY on exact synthetic gt_dens, 0 on real)
-#     Path 2 (Tone):      6x 1x FFC-ResNet + pos_enc FiLM with exact Hermitian
-#                         2x centered FFT (Wr_even + i*Wi_odd -> radial softplus
-#                         gain -> real 1x1 mix; exact 0d==90d Hermitian symmetry)
-#     Merger:             1x Conv + SimpleResBlock after BOTH paths
-# ---------------------------------------------------------------------------
-class Hermitian2xSpectralTransform(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, fft_pad: int = 2):
-        super().__init__()
-        self.fft_pad = fft_pad
-        mid = out_ch // 2
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_ch, mid, 1, bias=False),
-            nn.GroupNorm(8, mid),
-            nn.SiLU(inplace=True),
-        )
-        # Complex 3x3 FFT kernels constrained to exact Hermitian form: Wr even (cos), Wi odd (sin, Wi(0,0)==0)
-        # BOTH pre-gain (wr1/wi1: un-flips hole-corrupted complex bins before |z|) AND post-gain (wr2/wi2) are required!
-        self.wr1 = nn.Parameter(torch.zeros(mid, mid, 3, 3))
-        self.wi1 = nn.Parameter(torch.zeros(mid, mid, 3, 3))
-        self.wr2 = nn.Parameter(torch.zeros(mid, mid, 3, 3))
-        self.wi2 = nn.Parameter(torch.zeros(mid, mid, 3, 3))
-        with torch.no_grad():
-            self.wr1[:, :, 1, 1].copy_(torch.eye(mid))
-            self.wr2[:, :, 1, 1].copy_(torch.eye(mid))
-
-        # Radial gain on [m_norm (clamped for bf16 safety), log1p(m_norm), |fy|*2, fx*2]
-        self.gain_net = nn.Sequential(
-            nn.Conv2d(mid * 2 + 2, mid, 1),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(mid, mid, 1),
-        )
-        nn.init.zeros_(self.gain_net[-1].weight)
-        nn.init.zeros_(self.gain_net[-1].bias)
-        self.conv2 = nn.Conv2d(mid, out_ch, 1, bias=False)
-
-    @staticmethod
-    def _herm_pad_3x3(zr: torch.Tensor, zi: torch.Tensor, flip_y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        zr_w = torch.cat([zr[:, :, flip_y, 1:2], zr, zr[:, :, flip_y, -2:-1]], dim=3)
-        zi_w = torch.cat([-zi[:, :, flip_y, 1:2], zi, -zi[:, :, flip_y, -2:-1]], dim=3)
-        return F.pad(zr_w, (0, 0, 1, 1), mode="circular"), F.pad(zi_w, (0, 0, 1, 1), mode="circular")
-
-    @staticmethod
-    def _herm_conv(zr: torch.Tensor, zi: torch.Tensor, wr_raw: torch.Tensor, wi_raw: torch.Tensor, flip_y: torch.Tensor):
-        wr = 0.5 * (wr_raw + wr_raw.flip(-2, -1))
-        wi = 0.5 * (wi_raw - wi_raw.flip(-2, -1))
-        pr, pi = Hermitian2xSpectralTransform._herm_pad_3x3(zr, zi, flip_y)
-        r = F.conv2d(pr, wr) - F.conv2d(pi, wi)
-        i = F.conv2d(pi, wr) + F.conv2d(pr, wi)
-        return r, i
-
-    def _fft_core(self, x1: torch.Tensor) -> torch.Tensor:
-        dtype_in = x1.dtype
-        x_f = x1.float()
-        B, C, H, W = x_f.shape
-        if self.fft_pad > 1:
-            Hp, Wp = H * self.fft_pad, W * self.fft_pad
-            ph0, pw0 = (Hp - H) // 2, (Wp - W) // 2
-            x_pad = F.pad(x_f, (pw0, Wp - W - pw0, ph0, Hp - H - ph0), mode="constant", value=0.0)
-        else:
-            Hp, Wp, ph0, pw0 = H, W, 0, 0
-            x_pad = x_f
-
-        z = torch.fft.rfft2(x_pad, norm="ortho") * float(self.fft_pad)
-        zr, zi = z.real.to(dtype_in), z.imag.to(dtype_in)
-        flip_y = (-torch.arange(Hp, device=x1.device)) % Hp
-
-        # Layer 1: Exact Hermitian 3x3 complex conv BEFORE radial gain
-        r1, i1 = self._herm_conv(zr, zi, self.wr1.to(dtype_in), self.wi1.to(dtype_in), flip_y)
-        r1f, i1f = r1.float(), i1.float()
-
-        # Phase-equivariant, Hermitian-exact radial gain (init=1.0, max=8.0)
-        mag = torch.sqrt(r1f * r1f + i1f * i1f + 1e-8)
-        m_norm = mag / (mag.mean(dim=(2, 3), keepdim=True) + 1e-5)
-        fy = torch.fft.fftfreq(Hp, device=x1.device, dtype=torch.float32).abs() * 2.0
-        fx = torch.fft.rfftfreq(Wp, device=x1.device, dtype=torch.float32) * 2.0
-        pe = torch.stack(torch.meshgrid(fy, fx, indexing="ij"), dim=0).unsqueeze(0).expand(B, -1, -1, -1)
-        g_in = torch.cat([m_norm.clamp_max(32.0), torch.log1p(m_norm), pe], dim=1).to(dtype_in)
-        g = F.softplus(self.gain_net(g_in).float() + 0.54132485).clamp_max(8.0)
-
-        # Layer 2: Exact Hermitian 3x3 complex conv AFTER radial gain
-        r2, i2 = self._herm_conv((r1f * g).to(dtype_in), (i1f * g).to(dtype_in), self.wr2.to(dtype_in), self.wi2.to(dtype_in), flip_y)
-        out_full = torch.fft.irfft2(torch.complex(r2.float(), i2.float()), s=(Hp, Wp), norm="ortho") / float(self.fft_pad)
-        return out_full[:, :, ph0 : ph0 + H, pw0 : pw0 + W].to(dtype_in)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x1 = self.conv1(x)
-        if self.training and self.fft_pad > 1:
-            out = torch.utils.checkpoint.checkpoint(self._fft_core, x1, use_reentrant=False)
-        else:
-            out = self._fft_core(x1)
-        return self.conv2(x1 + out)
-
-
-class HermFFCBlock(nn.Module):
-    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1, fft_pad: int = 2):
-        super().__init__()
-        cg = int(ch * ratio_g)
-        cl = ch - cg
-        self.cl, self.cg = cl, cg
-        self.l2l = nn.Conv2d(cl, cl, 3, padding=dilation, dilation=dilation, padding_mode="reflect", bias=False)
-        self.l2g = nn.Conv2d(cl, cg, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2l = nn.Conv2d(cg, cl, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2g = Hermitian2xSpectralTransform(cg, cg, fft_pad=fft_pad)
-        self.norm_l = nn.GroupNorm(8, cl)
-        self.norm_g = nn.GroupNorm(8, cg)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xl, xg = x[:, : self.cl], x[:, self.cl :]
-        out_l = self.act(self.norm_l(self.l2l(xl) + self.g2l(xg)))
-        out_g = self.act(self.norm_g(self.l2g(xl) + self.g2g(xg)))
-        return torch.cat([out_l, out_g], dim=1)
-
-
-class HermFFCResBlock(nn.Module):
-    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1, fft_pad: int = 2):
-        super().__init__()
-        self.b1 = HermFFCBlock(ch, ratio_g=0.5, dilation=dilation, fft_pad=fft_pad)
-        self.b2 = HermFFCBlock(ch, ratio_g=0.5, dilation=1, fft_pad=fft_pad)
-        self.film = nn.Linear(cond_dim, ch * 2)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-
-    def forward(self, x: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.b1(x)
-        if cond is not None:
-            gb = self.film(cond).unsqueeze(-1).unsqueeze(-1)
-            gamma, beta = gb.chunk(2, dim=1)
-            h = h * (1.0 + gamma) + beta
-        return x + self.b2(h)
-
-
-class LearnedPosEncoder(nn.Module):
-    """Pools [mu, std, area_frac] over mask_pos with zero hard if/else branching.
-    Learns naturally what to extract when mask_pos is active and to stay neutral when mask_pos == 0."""
-
-    def __init__(self, feat_ch: int, cond_dim: int = 128):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(feat_ch * 2 + 1, cond_dim),
-            nn.SiLU(inplace=True),
-            nn.Linear(cond_dim, cond_dim),
-        )
-
-    def forward(self, feat: torch.Tensor, mask_pos: torch.Tensor) -> torch.Tensor:
-        m = mask_pos.float()
-        f = feat.float()
-        area = m.sum(dim=(2, 3))
-        area_frac = m.mean(dim=(2, 3))
-        denom = area.clamp_min(1.0)
-        mu = (f * m).sum(dim=(2, 3)) / denom
-        var = (((f - mu.unsqueeze(-1).unsqueeze(-1)) ** 2) * m).sum(dim=(2, 3)) / denom
-        sd = var.clamp_min(1e-6).sqrt() * (area > 0.0).float()
-        stats = torch.cat([mu, sd, area_frac], dim=1).to(feat.dtype)
-        return self.mlp(stats)
-
-
-def _apply_2d_rope_grid(t: torch.Tensor, gh: int, gw: int, max_period: float = 32.0) -> torch.Tensor:
-    B, nh, N, D = t.shape
-    q = D // 4
-    inv_f = math.pi / (max_period ** (torch.arange(0, q, device=t.device, dtype=torch.float32) / max(1, q - 1)))
-    yy = torch.arange(gh, device=t.device, dtype=torch.float32)
-    xx = torch.arange(gw, device=t.device, dtype=torch.float32)
-    fy = torch.outer(yy, inv_f)[:, None, :].expand(gh, gw, q).reshape(N, q)
-    fx = torch.outer(xx, inv_f)[None, :, :].expand(gh, gw, q).reshape(N, q)
-    cy, sy = fy.cos().to(t.dtype), fy.sin().to(t.dtype)
-    cx, sx = fx.cos().to(t.dtype), fx.sin().to(t.dtype)
-    t1, t2, t3, t4 = t[..., :q], t[..., q : 2 * q], t[..., 2 * q : 3 * q], t[..., 3 * q : 4 * q]
-    return torch.cat([t1 * cy - t2 * sy, t1 * sy + t2 * cy, t3 * cx - t4 * sx, t3 * sx + t4 * cx], dim=-1)
-
-
-class TinyViTBlock(nn.Module):
-    """Standard ViT + 2D RoPE + QK-Norm + SwiGLU FFN."""
-
-    def __init__(self, dim: int = 64, heads: int = 4, mlp_ratio: float = 2.0):
-        super().__init__()
-        self.heads = heads
-        self.hd = dim // heads
-        self.n1 = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.proj = nn.Linear(dim, dim)
-        self.scale = nn.Parameter(torch.full((1, heads, 1, 1), 8.0))
-        self.n2 = nn.LayerNorm(dim)
-        hid = int(dim * mlp_ratio)
-        self.w_gate_up = nn.Linear(dim, hid * 2, bias=False)
-        self.w_down = nn.Linear(hid, dim, bias=False)
-
-    def forward(self, x: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
-        B, N, D = x.shape
-        q, k, v = self.qkv(self.n1(x)).reshape(B, N, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
-        q = _apply_2d_rope_grid(F.normalize(q.float(), dim=-1).to(q.dtype), gh, gw) * self.scale.to(q.dtype)
-        k = _apply_2d_rope_grid(F.normalize(k.float(), dim=-1).to(k.dtype), gh, gw)
-        a = F.scaled_dot_product_attention(q, k, v, scale=1.0)
-        x = x + self.proj(a.transpose(1, 2).reshape(B, N, D))
-        gate, up = self.w_gate_up(self.n2(x)).chunk(2, dim=-1)
-        return x + self.w_down(F.silu(gate) * up)
-
-
-class BottleneckPatchEmbed(nn.Module):
-    """JiT-style (arXiv:2511.13720) low-rank linear patch embedding: Conv(p, s=p, bias=False) -> Conv(1x1)."""
-
-    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 24, embed_dim: int = 64):
-        super().__init__()
-        self.patch_size = patch_size
-        self.proj1 = nn.Conv2d(in_ch, pca_dim, kernel_size=patch_size, stride=patch_size, bias=False)
-        self.proj2 = nn.Conv2d(pca_dim, embed_dim, kernel_size=1, stride=1, bias=True)
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
-        t = self.proj2(self.proj1(x))
-        gh, gw = t.shape[2], t.shape[3]
-        return t.flatten(2).transpose(1, 2), gh, gw
-
-
-class Patch16IntensityViT(nn.Module):
-    """JiT-style Patch-16 2D-RoPE SwiGLU ViT:
-      - Low-rank BottleneckPatchEmbed (p=16 -> pca=32 -> dim=128)
-      - 6x TinyViTBlock (2D-RoPE + QK-Norm + SwiGLU)
-      - RMSNorm + 4-stage progressive Bilinear+Conv3x3 decoder (no GroupNorm so DC luminance is preserved,
-        zero 16x16 patch seam artifacts!) -> f_int (16ch)
-      - Lightweight 1x1 linear probe strictly for synthetic gt_dens hole-infill supervision."""
-
-    def __init__(self, in_ch: int = 3, patch_size: int = 16, pca_dim: int = 32, dim: int = 128, depth: int = 6, heads: int = 4, out_ch: int = 16):
-        super().__init__()
-        assert patch_size == 16, "Patch16IntensityViT progressive decoder expects patch_size=16 (4x 2x upsample)"
-        self.patch_size = patch_size
-        self.dim = dim
-        self.out_ch = out_ch
-        self.patch_embed = BottleneckPatchEmbed(in_ch=in_ch, patch_size=patch_size, pca_dim=pca_dim, embed_dim=dim)
-        self.blocks = nn.ModuleList([TinyViTBlock(dim=dim, heads=heads) for _ in range(depth)])
-        self.norm_final = nn.RMSNorm(dim)
-        # 4-stage progressive upsampler (16->32->64->128->256): eliminates 16x16 unpatchify mosaic while
-        # keeping sharp multi-tone seams via Conv3x3 at every scale (no GroupNorm -> exact DC intensity preserved)
-        def _up(ci: int, co: int, act: bool = True) -> nn.Sequential:
-            layers: list[nn.Module] = [
-                nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
-                nn.Conv2d(ci, co, 3, padding=1, padding_mode="reflect"),
-            ]
-            if act:
-                layers.append(nn.SiLU(inplace=True))
-            return nn.Sequential(*layers)
-
-        self.dec = nn.Sequential(
-            _up(dim, 64, act=True),
-            _up(64, 48, act=True),
-            _up(48, 32, act=True),
-            _up(32, out_ch, act=False),
-        )
-        # Lightweight 1x1 linear probe strictly for synthetic intensity supervision (not fed to merger!)
-        self.int_probe = nn.Conv2d(out_ch, 1, 1)
-
-    def forward(self, x: torch.Tensor, return_probe: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
-        B, C, H, W = x.shape
-        p = self.patch_size
-        ph, pw = (p - H % p) % p, (p - W % p) % p
-        xp = F.pad(x, (0, pw, 0, ph), mode="reflect") if (ph or pw) else x
-        tok, gh, gw = self.patch_embed(xp)
-        for blk in self.blocks:
-            tok = blk(tok, gh, gw)
-        feat = self.norm_final(tok).transpose(1, 2).reshape(B, self.dim, gh, gw)
-        f_int = self.dec(feat)[:, :, :H, :W]
-        pred_int = torch.sigmoid(self.int_probe(f_int)) if return_probe else None
-        return f_int, pred_int
-
-
-class Hermitian2xViTNet(nn.Module):
-    """Two-Path Screentone Network:
-      - Path 1 (Intensity): Patch-16 2D-RoPE SwiGLU ViT -> f_int (16ch), supervised via 1x1 probe on synth gt_dens only
-      - Path 2 (Tone):      6x 1x FFC-ResNet + learned pos_enc FiLM with exact Hermitian 2x centered FFT
-      - Merger:             1x Conv + SimpleResBlock combining [h_tone, f_int] -> pixel
-    """
-
-    def __init__(
-        self,
-        in_ch: int = 3,
-        base: int = 64,
-        dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4),
-        cond_dim: int = 128,
-        fft_pad: int = 2,
-    ):
-        super().__init__()
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_ch, base, 5, padding=2, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-        )
-        self.pos_enc = LearnedPosEncoder(base, cond_dim=cond_dim)
-        self.ffc = nn.ModuleList(
-            [HermFFCResBlock(base, cond_dim=cond_dim, dilation=d, fft_pad=fft_pad) for d in dilations]
-        )
-        self.int_vit = Patch16IntensityViT(in_ch=in_ch, dim=64, depth=3, heads=4, out_ch=16)
-        self.head = nn.Sequential(
-            nn.Conv2d(base + 16, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            SimpleResBlock(base),
-            nn.Conv2d(base, 1, 3, padding=1, padding_mode="reflect"),
-        )
-
-    def forward(self, x: torch.Tensor, return_int: bool = False):
-        h = self.stem(x)
-        cond = self.pos_enc(h, x[:, 2:3])
-        for blk in self.ffc:
-            h = blk(h, cond=cond)
-        f_int, pred_int = self.int_vit(x, return_probe=return_int)
-        pred = torch.sigmoid(self.head(torch.cat([h, f_int], dim=1)))
-        if return_int:
-            return pred, pred_int
-        return pred
-
-
-# ---------------------------------------------------------------------------
-# 1e. All-In Attention Two-Path Network (AxialFreqViTNet, --arch axial_vit)
-#     Path 1 (Intensity): Patch-16 2D-RoPE QK-Norm SwiGLU ViT -> f_int (16ch)
-#                         + lightweight 1x1 training-only probe (exact synth gt_dens only)
-#     Path 2 (Tone):      6x 1x FFC-ResNet + LearnedPosEncoder FiLM using pure 1x rfft2
-#                         (ZERO 2x padding, ZERO Hermitian 3x3 convs!) with 1D Axial
-#                         Complex Attention across ALL H fy-bins (circular RoPE) & ALL
-#                         W/2+1 fx-bins, conditioned on rfft2([mask_neg, mask_pos])
-#     Merger:             1x Conv + SimpleResBlock on cat([h_tone, f_int]) -> pixel
-# ---------------------------------------------------------------------------
-def _rope1d_freq(t: torch.Tensor, L: int, circular: bool = False) -> torch.Tensor:
-    """1D RoPE along a frequency axis of length L on (B, heads, L, hd).
-    When circular=True (for fy in rfft2), uses integer multiples of 2*pi/L so DC (0 <-> L-1)
-    and Nyquist (L/2-1 <-> L/2) both wrap smoothly with exact distance 1."""
-    B, nh, N, D = t.shape
-    half = D // 2
-    if circular:
-        # Integer harmonics 1, 2, 4, ... -> exact periodicity across DC and Nyquist!
-        freqs = (2.0 ** torch.arange(0, half, device=t.device, dtype=torch.float32)) * (2.0 * math.pi / float(max(N, 2)))
-    else:
-        freqs = math.pi / (float(max(L, 16)) ** (torch.arange(0, half, device=t.device, dtype=torch.float32) / max(1, half - 1)))
-    pos = torch.arange(N, device=t.device, dtype=torch.float32)
-    ang = torch.outer(pos, freqs)  # (N, half)
-    c, s = ang.cos().to(t.dtype)[None, None], ang.sin().to(t.dtype)[None, None]
-    t1, t2 = t[..., :half], t[..., half:]
-    return torch.cat([t1 * c - t2 * s, t1 * s + t2 * c], dim=-1)
-
-
-class AxialFreq1DAttn(nn.Module):
-    """1D QK-Norm + RoPE Attention along a full frequency axis (fy or fx)."""
-
-    def __init__(self, dim: int = 32, heads: int = 4, circular: bool = False):
-        super().__init__()
-        self.heads = heads
-        self.hd = dim // heads
-        self.circular = circular
-        self.norm = nn.LayerNorm(dim)
-        self.qkv = nn.Linear(dim, dim * 3, bias=False)
-        self.proj = nn.Linear(dim, dim)
-        self.scale = nn.Parameter(torch.full((1, heads, 1, 1), 8.0))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        B, L, D = x.shape
-        q, k, v = self.qkv(self.norm(x)).reshape(B, L, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
-        q = _rope1d_freq(F.normalize(q.float(), dim=-1).to(q.dtype), L, circular=self.circular) * self.scale.to(q.dtype)
-        k = _rope1d_freq(F.normalize(k.float(), dim=-1).to(k.dtype), L, circular=self.circular)
-        a = F.scaled_dot_product_attention(q, k, v, scale=1.0)
-        return x + self.proj(a.transpose(1, 2).reshape(B, L, D))
-
-
-class AxialComplexFreqTransform(nn.Module):
-    """Pure 1x rfft2 (zero 2x padding) with 1D Axial Complex Attention across all H fy-bins & W/2+1 fx-bins.
-    Injects rfft2([mask_neg, mask_pos]) so attention learns full-spectrum complex mixing/unmixing."""
-
-    def __init__(self, in_ch: int, out_ch: int, attn_dim: int = 32, grad_ckpt: bool = False):
-        super().__init__()
-        self.grad_ckpt = grad_ckpt
-        mid = out_ch // 2
-        self.mid = mid
-        self.conv1 = nn.Sequential(
-            nn.Conv2d(in_ch, mid, 1, bias=False),
-            nn.GroupNorm(8, mid),
-            nn.SiLU(inplace=True),
-        )
-        # Per-bin features: [asinh(zr)(16), asinh(zi)(16), log1p(|z|)(16), asinh(zm_r)(2), asinh(zm_i)(2), |fy|, fx] = 54 ch
-        self.in_proj = nn.Conv2d(mid * 3 + 6, attn_dim, 1)
-        self.attn_y = AxialFreq1DAttn(attn_dim, heads=4, circular=True)
-        self.attn_x = AxialFreq1DAttn(attn_dim, heads=4, circular=False)
-        self.ffn = nn.Sequential(
-            nn.Conv2d(attn_dim, attn_dim * 2, 1),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(attn_dim * 2, mid * 4, 1),  # [a, b, dr, di] -> complex weight (1+a+ib)*z + (dr+idi)
-        )
-        nn.init.zeros_(self.ffn[-1].weight)
-        nn.init.zeros_(self.ffn[-1].bias)
-        self.conv2 = nn.Conv2d(mid, out_ch, 1, bias=False)
-
-    def _fft_core(self, x1: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-        dtype_in = x1.dtype
-        x_f = x1.float()
-        B, C, H, W = x_f.shape
-
-        z = torch.fft.rfft2(x_f, norm="ortho")
-        zm = torch.fft.rfft2(masks.float(), norm="ortho")
-        zr, zi = z.real, z.imag
-        Wf = zr.shape[3]
-        mag = torch.sqrt(zr * zr + zi * zi + 1e-8)
-        m_log = torch.log1p(mag / (mag.mean(dim=(2, 3), keepdim=True) + 1e-5))
-
-        fy = torch.fft.fftfreq(H, device=x1.device, dtype=torch.float32).abs() * 2.0
-        fx = torch.fft.rfftfreq(W, device=x1.device, dtype=torch.float32) * 2.0
-        pe = torch.stack(torch.meshgrid(fy, fx, indexing="ij"), dim=0).unsqueeze(0).expand(B, -1, -1, -1)
-
-        tok_in = torch.cat(
-            [torch.asinh(zr), torch.asinh(zi), m_log, torch.asinh(zm.real), torch.asinh(zm.imag), pe], dim=1
-        ).to(dtype_in)
-        h = self.in_proj(tok_in)
-        D = h.shape[1]
-
-        # Global 1D Attention over ALL H vertical frequency bins (circular RoPE across DC & Nyquist)
-        hy = h.permute(0, 3, 2, 1).reshape(B * Wf, H, D)
-        hy = self.attn_y(hy)
-        h = hy.reshape(B, Wf, H, D).permute(0, 3, 2, 1)
-
-        # Global 1D Attention over ALL W/2+1 horizontal frequency bins
-        hx = h.permute(0, 2, 3, 1).reshape(B * H, Wf, D)
-        hx = self.attn_x(hx)
-        h = hx.reshape(B, H, Wf, D).permute(0, 3, 1, 2)
-
-        # Complex multiplicative modulation (1 + a + i*b) + complex additive correction (dr + i*di)
-        a, b, dr, di = self.ffn(h).float().chunk(4, dim=1)
-        a = 6.0 * torch.tanh(a / 6.0)
-        b = 6.0 * torch.tanh(b / 6.0)
-        ro = (1.0 + a) * zr - b * zi + dr
-        io = (1.0 + a) * zi + b * zr + di
-
-        # Out-of-place Hermitian symmetry on fx=0 and fx=Nyquist for exact real irfft2
-        flip_y = (-torch.arange(H, device=x1.device)) % H
-        r0 = 0.5 * (ro[:, :, :, :1] + ro[:, :, flip_y, :1])
-        i0 = 0.5 * (io[:, :, :, :1] - io[:, :, flip_y, :1])
-        rn = 0.5 * (ro[:, :, :, -1:] + ro[:, :, flip_y, -1:])
-        in_ = 0.5 * (io[:, :, :, -1:] - io[:, :, flip_y, -1:])
-        ro = torch.cat([r0, ro[:, :, :, 1:-1], rn], dim=3)
-        io = torch.cat([i0, io[:, :, :, 1:-1], in_], dim=3)
-
-        return torch.fft.irfft2(torch.complex(ro, io), s=(H, W), norm="ortho").to(dtype_in)
-
-    def forward(self, x: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-        x1 = self.conv1(x)
-        if self.training and self.grad_ckpt:
-            out = torch.utils.checkpoint.checkpoint(self._fft_core, x1, masks, use_reentrant=False)
-        else:
-            out = self._fft_core(x1, masks)
-        return self.conv2(x1 + out)
-
-
-class AxialFFCBlock(nn.Module):
-    def __init__(self, ch: int, ratio_g: float = 0.5, dilation: int = 1, grad_ckpt: bool = False):
-        super().__init__()
-        cg = int(ch * ratio_g)
-        cl = ch - cg
-        self.cl, self.cg = cl, cg
-        self.l2l = nn.Conv2d(cl, cl, 3, padding=dilation, dilation=dilation, padding_mode="reflect", bias=False)
-        self.l2g = nn.Conv2d(cl, cg, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2l = nn.Conv2d(cg, cl, 3, padding=1, padding_mode="reflect", bias=False)
-        self.g2g = AxialComplexFreqTransform(cg, cg, attn_dim=32, grad_ckpt=grad_ckpt)
-        self.norm_l = nn.GroupNorm(8, cl)
-        self.norm_g = nn.GroupNorm(8, cg)
-        self.act = nn.SiLU(inplace=True)
-
-    def forward(self, x: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-        xl, xg = x[:, : self.cl], x[:, self.cl :]
-        out_l = self.act(self.norm_l(self.l2l(xl) + self.g2l(xg)))
-        out_g = self.act(self.norm_g(self.l2g(xl) + self.g2g(xg, masks)))
-        return torch.cat([out_l, out_g], dim=1)
-
-
-class AxialFFCResBlock(nn.Module):
-    def __init__(self, ch: int, cond_dim: int = 128, dilation: int = 1, grad_ckpt: bool = False):
-        super().__init__()
-        self.b1 = AxialFFCBlock(ch, ratio_g=0.5, dilation=dilation, grad_ckpt=grad_ckpt)
-        self.b2 = AxialFFCBlock(ch, ratio_g=0.5, dilation=1, grad_ckpt=grad_ckpt)
-        self.film = nn.Linear(cond_dim, ch * 2)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-
-    def forward(self, x: torch.Tensor, masks: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        h = self.b1(x, masks)
-        gb = self.film(cond).unsqueeze(-1).unsqueeze(-1)
-        gamma, beta = gb.chunk(2, dim=1)
-        h = h * (1.0 + gamma) + beta
-        return x + self.b2(h, masks)
-
-
-class AxialFreqViTNet(nn.Module):
-    """All-In Attention Two-Path Screentone Network:
-      - Path 1 (Intensity): Patch-16 2D-RoPE QK-Norm SwiGLU ViT -> f_int (16ch) + 1x1 probe (synth gt_dens only)
-      - Path 2 (Tone):      6x 1x FFC-ResNet + LearnedPosEncoder FiLM with 1x rfft2 Axial Complex Freq Attention
-      - Merger:             1x Conv + SimpleResBlock on cat([h_tone, f_int]) -> pixel
-    """
-
-    def __init__(
-        self,
-        in_ch: int = 3,
-        base: int = 64,
-        dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4),
-        cond_dim: int = 128,
-        grad_ckpt: bool = False,
-    ):
-        super().__init__()
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_ch, base, 5, padding=2, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
-            nn.GroupNorm(8, base),
-            nn.SiLU(inplace=True),
-        )
-        self.pos_enc = LearnedPosEncoder(base, cond_dim=cond_dim)
-        self.ffc = nn.ModuleList([AxialFFCResBlock(base, cond_dim=cond_dim, dilation=d, grad_ckpt=grad_ckpt) for d in dilations])
-        self.int_vit = Patch16IntensityViT(in_ch=in_ch, pca_dim=32, dim=128, depth=6, heads=4, out_ch=16)
-        # Normalize/center h_tone BEFORE concat (strips global DC drift across resolutions), then plain Conv-SiLU
-        # merger with NO GroupNorm after concat so f_int intensity passes through untouched
-        self.tone_norm = nn.GroupNorm(8, base)
-        self.merge_head = nn.Sequential(
-            nn.Conv2d(base + 16, base, 3, padding=1, padding_mode="reflect"),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, base, 3, padding=1, padding_mode="reflect"),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(base, 1, 3, padding=1, padding_mode="reflect"),
-        )
-
-    def forward(self, x: torch.Tensor, return_int: bool = False):
-        h = self.stem(x)
-        cond = self.pos_enc(h, x[:, 2:3])
-        masks = x[:, 1:3]  # [mask_neg, mask_pos]
-        for blk in self.ffc:
-            h = blk(h, masks, cond)
-        f_int, pred_int = self.int_vit(x, return_probe=return_int)
-        pred = torch.sigmoid(self.merge_head(torch.cat([self.tone_norm(h), f_int], dim=1)))
-        if return_int:
-            return pred, pred_int
-        return pred
+from mangatone import MangaToneConfig, MangaToneNet
 
 
 # ---------------------------------------------------------------------------
@@ -1877,15 +814,8 @@ class MixedScreentoneExtenderDataset(Dataset):
 
 
 # ---------------------------------------------------------------------------
-# 5. Screentone Loss (L1 + Local Mean/Std + Sobel HF + 2D FFT Magnitude)
+# 5. Final Losses (Pixel L1 + Complex 2D FFT + DINOv3 4x Zoom Perceptual)
 # ---------------------------------------------------------------------------
-def local_mean_std(x: torch.Tensor, k: int = 7) -> tuple[torch.Tensor, torch.Tensor]:
-    pad = k // 2
-    mu = F.avg_pool2d(F.pad(x, (pad, pad, pad, pad), mode="reflect"), k, stride=1)
-    mu2 = F.avg_pool2d(F.pad(x * x, (pad, pad, pad, pad), mode="reflect"), k, stride=1)
-    return mu, (mu2 - mu * mu).clamp_min(1e-6).sqrt()
-
-
 class ScreentoneInpaintLoss(nn.Module):
     """Minimal 2-term screentone loss: masked Pixel L1 + Complex 2D FFT (linear + log1p).
     Using complex difference |Z_pred - Z_gt| (instead of ||Z_p|-|Z_t||) directly penalizes
@@ -1931,47 +861,6 @@ class ScreentoneInpaintLoss(nn.Module):
 
         total = 1.0 * l_l1 + 2.0 * l_fft
         return total, {"l1": l_l1.item(), "fft": l_fft.item()}
-
-
-class DualScalePatchDiscriminator(nn.Module):
-    """Mask-Conditioned (~155k param) Spectral-Norm PatchGAN operating at BOTH 1x (dot sharpness/
-    black-floor/phase) and 1/4x zoomed-out (moire/brightness box detector). Discarded at inference.
-    Takes [img, mask_neg] (2 ch) identically on real (gt, mask_neg) and fake (comp, mask_neg) so
-    mask_neg tells D the exact hole boundary to scrutinize without leaking real/fake identity."""
-
-    def __init__(self, in_ch: int = 2):
-        super().__init__()
-        sn = nn.utils.spectral_norm
-        self.d_1x = nn.ModuleList([
-            nn.Sequential(sn(nn.Conv2d(in_ch, 32, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
-            nn.Sequential(sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
-            nn.Sequential(sn(nn.Conv2d(64, 128, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
-            sn(nn.Conv2d(128, 1, 3, stride=1, padding=1)),
-        ])
-        self.d_4x = nn.ModuleList([
-            nn.Sequential(sn(nn.Conv2d(in_ch, 32, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
-            nn.Sequential(sn(nn.Conv2d(32, 64, 4, stride=2, padding=1)), nn.LeakyReLU(0.2, inplace=True)),
-            sn(nn.Conv2d(64, 1, 3, stride=1, padding=1)),
-        ])
-
-    @staticmethod
-    def _run_branch(layers: nn.ModuleList, x: torch.Tensor, return_feats: bool):
-        feats = []
-        h = x
-        for i, lay in enumerate(layers):
-            h = lay(h)
-            if return_feats and i < len(layers) - 1:
-                feats.append(h)
-        return h, feats
-
-    def forward(self, img: torch.Tensor, mask_neg: torch.Tensor, return_feats: bool = False):
-        x1 = torch.cat([img, mask_neg], dim=1)
-        x4 = F.avg_pool2d(x1, kernel_size=4, stride=4)
-        o1, f1 = self._run_branch(self.d_1x, x1, return_feats)
-        o4, f4 = self._run_branch(self.d_4x, x4, return_feats)
-        if return_feats:
-            return o1, o4, f1 + f4
-        return o1, o4
 
 
 class DINOv3ZoomPerceptualLoss(nn.Module):
@@ -2272,46 +1161,49 @@ def save_train_preview(x: torch.Tensor, pred: torch.Tensor, y: torch.Tensor, ste
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="Train Two-Path Polar-FFT + Intensity U-Net screentone extender")
+    ap = argparse.ArgumentParser(description="Train MangaTone (Two-Path Axial-FFT + Intensity-ViT) screentone inpainter")
     ap.add_argument("--manga-dir", type=str, default="", help="Optional manga pages dir for --mine-real")
     ap.add_argument("--real-cache", type=str, default="", help="Optional mined real manga screentone cache dir")
     ap.add_argument("--csp-path", type=str, default="", help="Optional external screentone renderer path (loaded dynamically)")
-    ap.add_argument("--out-dir", type=str, default="output/lama_screentone")
-    ap.add_argument("--tb-dir", type=str, default="", help="Optional separate TensorBoard log dir (e.g. /content/tb/run on Colab SSD instead of Drive)")
-    ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing in axial_vit FFT blocks (saves VRAM on 8GB GPUs, slower by ~30%)")
-    ap.add_argument("--resume", type=str, default="", help="Optional .pt checkpoint to resume from (strict=False)")
-    ap.add_argument("--auto-resume", action="store_true", help="Automatically resume full training state (step/opt/sched/ema) from <out-dir>/training_state.pt if present")
-    ap.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Mixed precision mode (auto selects bf16 on Ampere+/Blackwell, fp16+GradScaler on T4/Volta)")
+    ap.add_argument("--out-dir", type=str, default="output/mangatone")
+    ap.add_argument("--tb-dir", type=str, default="", help="Optional separate TensorBoard log dir (e.g. /content/tb/run on Colab SSD)")
+    ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing in FFT blocks (saves VRAM on 8GB GPUs)")
+    ap.add_argument("--resume", type=str, default="", help="Optional .pt or .safetensors weights to initialize from (strict=False)")
+    ap.add_argument("--auto-resume", action="store_true", help="Automatically resume full training state from <out-dir>/training_state.pt")
+    ap.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Mixed precision mode")
     ap.add_argument("--val-mountain", type=str, default="", help="Optional real manga validation image #1")
     ap.add_argument("--val-dense", type=str, default="", help="Optional real manga validation image #2")
     ap.add_argument("--mine-real", type=int, default=0, help="Mine N real manga screentone crops into --real-cache and exit")
     ap.add_argument("--preview-data", type=int, default=0, help="Save N dataloader preview samples and exit")
     ap.add_argument("--preview-out", type=str, default="")
-    ap.add_argument("--arch", type=str, default="axial_vit", choices=["axial_vit", "herm2x_vit", "v4_ctr2x", "ffc", "patch4_rope"], help="Model architecture")
-    ap.add_argument("--fft-pad", type=int, default=2, help="Centered FFT oversampling factor for herm2x_vit / v4_ctr2x (default 2 -> 512x512 on 256 crop)")
-    ap.add_argument("--fu-k", type=int, default=3, help="FFT conv kernel size for v4_ctr2x (default 3)")
-    ap.add_argument("--int-weight", type=float, default=15.0, help="Hole-weighted L2 (MSE) synthetic gt_density loss weight for axial_vit/herm2x_vit (0 on real data; ~15 balances MSE against l1 + 2*fft)")
-    ap.add_argument("--dim", type=int, default=192, help="Hidden dim for patch4_rope (default 192)")
-    ap.add_argument("--depth", type=int, default=8, help="Transformer depth for patch4_rope (default 8)")
+    ap.add_argument("--int-weight", type=float, default=15.0, help="Hole-weighted L2 synthetic gt_density probe weight (0 on real data)")
+    ap.add_argument("--dino-weight", type=float, default=0.0, help="Optional DINOv3 L3,6,9 4x zoomed-out patch-token perceptual loss weight (e.g. 0.35)")
+    ap.add_argument("--dino-scale", type=int, default=4, help="Downsample factor before DINOv3 perceptual loss (default 4)")
     ap.add_argument("--crop-size", type=int, default=256)
-    ap.add_argument("--real-prob", type=float, default=0.40)
-    ap.add_argument("--hard-mode", action="store_true", help="Focus synthetic data on tight moire pitches (1.8-5.5px), strong gradients, crisp halftones, and warps")
-    ap.add_argument("--batch-size", type=int, default=4)
-    ap.add_argument("--grad-accum", type=int, default=2)
-    ap.add_argument("--steps", type=int, default=30000)
+    ap.add_argument("--real-prob", type=float, default=0.25)
+    ap.add_argument("--hard-mode", action="store_true", help="Focus synthetic data on tight moire pitches, strong gradients, crisp halftones, and warps")
+    ap.add_argument("--batch-size", type=int, default=2)
+    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--min-lr", type=float, default=1e-5)
-    ap.add_argument("--gan-weight", type=float, default=0.0, help="Optional Mask-Conditioned Dual-Scale (1x + 1/4x) PatchGAN hinge loss weight (e.g. 0.015)")
-    ap.add_argument("--fm-weight", type=float, default=10.0, help="Discriminator Feature Matching L1 weight when --gan-weight > 0 (default 10.0)")
-    ap.add_argument("--gan-start", type=int, default=500, help="Step to start enabling PatchGAN + FM loss on generator (lets D warm up first)")
-    ap.add_argument("--dino-weight", type=float, default=0.0, help="Optional DINOv3 L3,6,9 4x zoomed-out patch-token perceptual loss weight (e.g. 0.25)")
-    ap.add_argument("--dino-scale", type=int, default=4, help="Downsample factor before DINOv3 perceptual loss (default 4 -> squint/zoomed-out view)")
-    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--log-every", type=int, default=25, help="Print & TensorBoard log interval in steps")
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--save-every", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
     return ap.parse_args()
+
+
+def _load_weights(path: str | Path, device: str) -> dict[str, torch.Tensor]:
+    p = Path(path)
+    if p.suffix.lower() == ".safetensors":
+        from safetensors.torch import load_file
+        return load_file(str(p), device=device)
+    sd = torch.load(p, map_location=device, weights_only=True)
+    if isinstance(sd, dict) and ("ema" in sd or "model" in sd):
+        sd = sd["ema"] if "ema" in sd else sd["model"]
+    return sd
 
 
 def main():
@@ -2347,7 +1239,6 @@ def main():
     elif args.amp == "fp16":
         amp_dtype = torch.float16
     else:
-        # Only pick bf16 automatically when hardware BF16 Tensor Cores exist (Ampere sm_80+); T4 (sm_75) uses native fp16!
         native_bf16 = torch.cuda.get_device_capability(0)[0] >= 8
         amp_dtype = torch.bfloat16 if native_bf16 else torch.float16
     use_amp = (device == "cuda") and (amp_dtype is not None)
@@ -2363,62 +1254,37 @@ def main():
     if writer is not None:
         print(f"TensorBoard logging -> {tb_dir}", flush=True)
 
-    if args.arch == "axial_vit":
-        net = AxialFreqViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4), grad_ckpt=args.grad_ckpt).to(device)
-    elif args.arch == "herm2x_vit":
-        net = Hermitian2xViTNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4), fft_pad=args.fft_pad).to(device)
-    elif args.arch == "v4_ctr2x":
-        net = V4CenteredPaddedNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4), fft_pad=args.fft_pad, fu_k=args.fu_k).to(device)
-    elif args.arch == "patch4_rope":
-        heads = max(4, args.dim // 32)
-        net = Patch4RoPENet(in_ch=3, dim=args.dim, depth=args.depth, heads=heads).to(device)
-    else:
-        net = LaMaTinyScreentoneNet(in_ch=3, base=64, dilations=(1, 2, 4, 1, 2, 4)).to(device)
+    net = MangaToneNet(MangaToneConfig(), grad_ckpt=args.grad_ckpt).to(device)
     if args.resume:
-        sd = torch.load(args.resume, map_location=device, weights_only=True)
-        if isinstance(sd, dict) and ("ema" in sd or "model" in sd):
-            sd = sd["ema"] if "ema" in sd else sd["model"]
-        # Seamlessly lift 1x1 wr/wi (v5->v7) or 1x1 fu.0 (v4->v4_ctr2x 3x3) into the center (1,1) of 3x3 kernels
+        sd = _load_weights(args.resume, device=device)
         cur_sd = net.state_dict()
-        for k in list(sd.keys()):
-            if k.endswith(".wr.weight") or k.endswith(".wi.weight"):
-                k1 = k.replace(".wr.weight", ".wr1.weight").replace(".wi.weight", ".wi1.weight")
-                if k1 in cur_sd and cur_sd[k1].shape[-2:] == (3, 3) and sd[k].shape[-2:] == (1, 1):
-                    w3 = torch.zeros_like(cur_sd[k1])
-                    w3[:, :, 1, 1] = sd.pop(k)[:, :, 0, 0]
-                    sd[k1] = w3
-            elif k.endswith(".g2g.fu.0.weight") and k in cur_sd and cur_sd[k].shape[-2:] == (3, 3) and sd[k].shape[-2:] == (1, 1):
-                w3 = torch.zeros_like(cur_sd[k])
-                w3[:, :, 1, 1] = sd[k][:, :, 0, 0]
-                sd[k] = w3
-        # Drop any shape-mismatched keys cleanly
         for k in list(sd.keys()):
             if k in cur_sd and cur_sd[k].shape != sd[k].shape:
                 sd.pop(k)
         incompat = net.load_state_dict(sd, strict=False)
-        print(f"Resumed weights from {args.resume} (missing={len(incompat.missing_keys)}, unexpected={len(incompat.unexpected_keys)})", flush=True)
+        print(
+            f"Resumed weights from {args.resume} "
+            f"(missing={len(incompat.missing_keys)}, unexpected={len(incompat.unexpected_keys)})",
+            flush=True,
+        )
     ema_net = copy.deepcopy(net).eval().requires_grad_(False)
     print(f"{net.__class__.__name__} params: {sum(p.numel() for p in net.parameters()):,} | real cache: {len(ds.real_stems)}", flush=True)
 
-    dl = DataLoader(ds, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=True, persistent_workers=(args.num_workers > 0))
+    dl = DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        persistent_workers=(args.num_workers > 0),
+    )
     dl_iter = iter(dl)
     crit = ScreentoneInpaintLoss(crop_size=args.crop_size, device=device)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.min_lr)
-
-    disc = DualScalePatchDiscriminator().to(device) if args.gan_weight > 0.0 else None
-    d_lr = max(args.lr * 2.0, 1.5e-4)
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=d_lr, betas=(0.0, 0.99), weight_decay=1e-4) if disc is not None else None
-    if disc is not None:
-        print(
-            f"DualScalePatchDiscriminator (mask-cond + FM) enabled: {sum(p.numel() for p in disc.parameters()):,} params "
-            f"| gan_w={args.gan_weight} fm_w={args.fm_weight} d_lr={d_lr:.1e} (start={args.gan_start})",
-            flush=True,
-        )
-
     dino_crit = DINOv3ZoomPerceptualLoss(device=device, dtype=amp_dtype, scale=args.dino_scale) if args.dino_weight > 0.0 else None
     if dino_crit is not None:
         print(f"DINOv3ZoomPerceptualLoss enabled: scale={args.dino_scale}x | weight={args.dino_weight} | layers={dino_crit.layers}", flush=True)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=args.min_lr)
 
     start_step = 0
     state_path = out_dir / "training_state.pt"
@@ -2430,9 +1296,6 @@ def main():
         sched.load_state_dict(st_ck["sched"])
         if use_scaler and "scaler" in st_ck and st_ck["scaler"]:
             scaler.load_state_dict(st_ck["scaler"])
-        if disc is not None and "disc" in st_ck and st_ck["disc"] is not None:
-            disc.load_state_dict(st_ck["disc"])
-            opt_d.load_state_dict(st_ck["opt_d"])
         start_step = int(st_ck["step"])
         print(f"Auto-resumed full training state from {state_path} at step {start_step}/{args.steps}", flush=True)
 
@@ -2440,14 +1303,12 @@ def main():
     if start_step == 0:
         run_validation(ema_net, val_cases, step=0, out_dir=out_dir, device=device, amp_dtype=amp_dtype, writer=writer)
 
-    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "dino": 0.0, "gan": 0.0, "fm": 0.0, "d_loss": 0.0}
+    running = {"loss": 0.0, "l1": 0.0, "fft": 0.0, "int": 0.0, "dino": 0.0}
     n_acc = 0
     t0 = time.time()
     print(f"Starting training loop at step {start_step + 1}..{args.steps} (log_every={args.log_every})...", flush=True)
     for step in range(start_step + 1, args.steps + 1):
         opt.zero_grad(set_to_none=True)
-        if opt_d is not None:
-            opt_d.zero_grad(set_to_none=True)
         pred_int = None
         for _ in range(args.grad_accum):
             try:
@@ -2460,89 +1321,36 @@ def main():
             y_int = y_int.to(device, non_blocking=True)
             has_int = has_int.to(device, non_blocking=True)
             m_neg = x[:, 1:2]
+
             with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
-                if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)):
-                    pred, pred_int = net(x, return_int=True)
-                else:
-                    pred, pred_int = net(x), None
+                pred, pred_int = net(x, return_intensity=True)
             loss, st = crit(pred, y, m_neg)
 
             int_val = 0.0
-            if pred_int is not None and args.int_weight > 0.0:
-                # Strictly supervise Path 1 on synthetic samples with exact gt_dens ONLY (0 weight on real data!),
-                # using hole-weighted L2 (MSE: 95% inside mask_neg, 5% outside) for continuous intensity infill.
+            if args.int_weight > 0.0:
                 w_int = (0.05 + 0.95 * m_neg.float()) * has_int.view(-1, 1, 1, 1)
                 l_int = (((pred_int.float() - y_int.float()) ** 2) * w_int).sum() / w_int.sum().clamp_min(1.0)
                 loss = loss + args.int_weight * l_int
                 int_val = l_int.item()
 
-            # Optional DINOv3 4x zoomed-out patch-token perceptual loss (synthetic + real manga!)
             dino_val = 0.0
-            comp = None
-            if dino_crit is not None or disc is not None:
-                comp = y.float() * (1.0 - m_neg.float()) + pred.float() * m_neg.float()
             if dino_crit is not None:
+                comp = y.float() * (1.0 - m_neg.float()) + pred.float() * m_neg.float()
                 l_dino = dino_crit(comp, y.float())
                 loss = loss + args.dino_weight * l_dino
                 dino_val = l_dino.item()
 
-            # Optional Mask-Conditioned Dual-Scale (1x + 1/4x zoomed-out) PatchGAN + Feature Matching (LaMa-style)
-            gan_val = 0.0
-            fm_val = 0.0
-            if disc is not None:
-                # Exact LaMa patch labels: ONLY patches overlapping mask_neg are fake on comp (zero contradictory labels outside!)
-                m1 = (F.max_pool2d(m_neg.float(), kernel_size=8, stride=8) > 0.0).float()
-                m4 = (F.max_pool2d(m_neg.float(), kernel_size=16, stride=16) > 0.0).float()
-                if step >= args.gan_start:
-                    for p_d in disc.parameters():
-                        p_d.requires_grad_(False)
-                    with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
-                        with torch.no_grad():
-                            _, _, r_feats = disc(y.float(), m_neg.float(), return_feats=True)
-                        g1, g4, f_feats = disc(comp, m_neg.float(), return_feats=True)
-                    l_gan = -0.5 * (
-                        (g1.float() * m1).sum() / m1.sum().clamp_min(1.0)
-                        + (g4.float() * m4).sum() / m4.sum().clamp_min(1.0)
-                    )
-                    l_fm = sum((ff.float() - rf.float()).abs().mean() for ff, rf in zip(f_feats, r_feats)) / float(len(f_feats))
-                    loss = loss + args.gan_weight * l_gan + args.fm_weight * l_fm
-                    gan_val = l_gan.item()
-                    fm_val = l_fm.item()
-                    for p_d in disc.parameters():
-                        p_d.requires_grad_(True)
-
             scaler.scale(loss / args.grad_accum).backward()
-
-            if disc is not None:
-                with torch.amp.autocast("cuda", dtype=amp_dtype or torch.float32, enabled=use_amp):
-                    r1, r4 = disc(y.float(), m_neg.float())
-                    f1, f4 = disc(comp.detach(), m_neg.float())
-                # Real on gt everywhere (weighted on hole/seam); on comp, FAKE strictly on m1/m4, REAL outside!
-                l_d1 = (F.relu(1.0 - r1.float()) * m1).sum() / m1.sum().clamp_min(1.0) + (
-                    F.relu(1.0 + f1.float()) * m1
-                ).sum() / m1.sum().clamp_min(1.0)
-                l_d4 = (F.relu(1.0 - r4.float()) * m4).sum() / m4.sum().clamp_min(1.0) + (
-                    F.relu(1.0 + f4.float()) * m4
-                ).sum() / m4.sum().clamp_min(1.0)
-                l_d = 0.25 * (l_d1 + l_d4)
-                scaler.scale(l_d / args.grad_accum).backward()
-                running["d_loss"] += l_d.item() / args.grad_accum
 
             running["loss"] += loss.item() / args.grad_accum
             running["int"] += int_val / args.grad_accum
             running["dino"] += dino_val / args.grad_accum
-            running["gan"] += gan_val / args.grad_accum
-            running["fm"] += fm_val / args.grad_accum
             for k, v in st.items():
                 running[k] += v / args.grad_accum
 
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         scaler.step(opt)
-        if opt_d is not None:
-            scaler.unscale_(opt_d)
-            torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
-            scaler.step(opt_d)
         scaler.update()
         sched.step()
         with torch.no_grad():
@@ -2557,12 +1365,11 @@ def main():
             lr_now = sched.get_last_lr()[0]
             int_rmse = math.sqrt(max(avg["int"], 0.0))
             int_w = args.int_weight * avg["int"]
-            int_s = f" int_l2={avg['int']:.5f}[w={int_w:.4f},rmse={int_rmse:.4f}]" if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)) else ""
             dino_s = f" dino={avg['dino']:.4f}[w={args.dino_weight*avg['dino']:.4f}]" if dino_crit is not None else ""
-            gan_s = f" gan={avg['gan']:.3f} fm={avg['fm']:.4f} d={avg['d_loss']:.3f}" if disc is not None else ""
             print(
                 f"step {step:6d}/{args.steps} | lr={lr_now:.2e} | {it_s:.2f} step/s | "
-                f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f}{int_s}{dino_s}{gan_s})",
+                f"loss={avg['loss']:.4f} (l1={avg['l1']:.4f} fft={avg['fft']:.4f} "
+                f"int_l2={avg['int']:.5f}[w={int_w:.4f},rmse={int_rmse:.4f}]{dino_s})",
                 flush=True,
             )
             if writer is not None:
@@ -2571,17 +1378,12 @@ def main():
                 writer.add_scalar("train/fft", avg["fft"], step)
                 writer.add_scalar("train/lr", lr_now, step)
                 writer.add_scalar("train/step_per_sec", it_s, step)
-                if isinstance(net, (AxialFreqViTNet, Hermitian2xViTNet)):
-                    writer.add_scalar("train/int_l2", avg["int"], step)
-                    writer.add_scalar("train/int_weighted", int_w, step)
-                    writer.add_scalar("train/int_rmse", int_rmse, step)
+                writer.add_scalar("train/int_l2", avg["int"], step)
+                writer.add_scalar("train/int_weighted", int_w, step)
+                writer.add_scalar("train/int_rmse", int_rmse, step)
                 if dino_crit is not None:
                     writer.add_scalar("train/dino", avg["dino"], step)
                     writer.add_scalar("train/dino_weighted", args.dino_weight * avg["dino"], step)
-                if disc is not None:
-                    writer.add_scalar("train/gan", avg["gan"], step)
-                    writer.add_scalar("train/fm", avg["fm"], step)
-                    writer.add_scalar("train/d_loss", avg["d_loss"], step)
                 writer.flush()
             running = {k: 0.0 for k in running}
             n_acc = 0
@@ -2602,8 +1404,6 @@ def main():
                     "opt": opt.state_dict(),
                     "sched": sched.state_dict(),
                     "scaler": scaler.state_dict() if use_scaler else None,
-                    "disc": disc.state_dict() if disc is not None else None,
-                    "opt_d": opt_d.state_dict() if opt_d is not None else None,
                 },
                 state_path,
             )
