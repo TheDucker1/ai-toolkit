@@ -178,7 +178,9 @@ class IntensityViT(nn.Module):
         )
         self.int_probe = nn.Conv2d(out_ch, 1, 1)
 
-    def forward(self, x: torch.Tensor, return_probe: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def forward(
+        self, x: torch.Tensor, return_probe: bool = False, return_probe_logits: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, _, H, W = x.shape
         p = self.patch_size
         ph, pw = (p - H % p) % p, (p - W % p) % p
@@ -188,7 +190,12 @@ class IntensityViT(nn.Module):
             tok = blk(tok, gh, gw)
         feat = self.norm_final(tok).transpose(1, 2).reshape(B, self.dim, gh, gw)
         f_int = self.dec(feat)[:, :, :H, :W]
-        pred_int = torch.sigmoid(self.int_probe(f_int)) if return_probe else None
+        if return_probe_logits:
+            pred_int = self.int_probe(f_int)
+        elif return_probe:
+            pred_int = torch.sigmoid(self.int_probe(f_int))
+        else:
+            pred_int = None
         return f_int, pred_int
 
 
@@ -435,21 +442,27 @@ class MangaToneNet(nn.Module):
             nn.Conv2d(c.base_channels, 1, 3, padding=1, padding_mode="reflect"),
         )
 
-    def forward_logits(self, x: torch.Tensor, return_intensity: bool = False):
+    def forward_logits(self, x: torch.Tensor, return_intensity: bool = False, return_intensity_logits: bool = False):
         h = self.stem(x)
         cond = self.pos_enc(h, x[:, 2:3])
         masks = x[:, 1:3]
         for blk in self.ffc:
             h = blk(h, masks, cond)
-        f_int, pred_int = self.int_vit(x, return_probe=return_intensity)
+        f_int, pred_int = self.int_vit(
+            x,
+            return_probe=(return_intensity and not return_intensity_logits),
+            return_probe_logits=return_intensity_logits,
+        )
         logits = self.merge_head(torch.cat([self.tone_norm(h), f_int], dim=1))
-        if return_intensity:
+        if return_intensity or return_intensity_logits:
             return logits, pred_int
         return logits
 
-    def forward(self, x: torch.Tensor, return_intensity: bool = False):
-        if return_intensity:
-            logits, pred_int = self.forward_logits(x, return_intensity=True)
+    def forward(self, x: torch.Tensor, return_intensity: bool = False, return_intensity_logits: bool = False):
+        if return_intensity or return_intensity_logits:
+            logits, pred_int = self.forward_logits(
+                x, return_intensity=return_intensity, return_intensity_logits=return_intensity_logits
+            )
             return torch.sigmoid(logits), pred_int
         return torch.sigmoid(self.forward_logits(x, return_intensity=False))
 
